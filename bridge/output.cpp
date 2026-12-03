@@ -11,20 +11,47 @@
 
 namespace {
 
-class MutableFrame final : public Com<IDeckLinkMutableVideoFrame_v14_2_1> {
+// Serves both frame generations: v14.2.1 hosts read the bytes from the frame,
+// current hosts query IDeckLinkVideoBuffer.
+class MutableFrame final : public IDeckLinkMutableVideoFrame_v14_2_1,
+                           public IDeckLinkMutableVideoFrame,
+                           public IDeckLinkVideoBuffer {
 public:
     MutableFrame(int stride, BMDPixelFormat format, BMDFrameFlags flags)
         : stride_(stride), format_(format), flags_(flags), data_(static_cast<size_t>(stride) * height) {}
 
     HRESULT QueryInterface(REFIID iid, void** out) override
     {
-        if (out && same_id(iid, IID_IDeckLinkVideoFrame_v14_2_1)) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (same_id(iid, unknown_id) || same_id(iid, IID_IDeckLinkMutableVideoFrame))
+            *out = static_cast<IDeckLinkMutableVideoFrame*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoFrame)) *out = static_cast<IDeckLinkVideoFrame*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoBuffer)) *out = static_cast<IDeckLinkVideoBuffer*>(this);
+        else if (same_id(iid, IID_IDeckLinkMutableVideoFrame_v14_2_1))
+            *out = static_cast<IDeckLinkMutableVideoFrame_v14_2_1*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoFrame_v14_2_1))
             *out = static_cast<IDeckLinkVideoFrame_v14_2_1*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return query(iid, out, IID_IDeckLinkMutableVideoFrame_v14_2_1);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
     }
+    ULONG AddRef() override { return ++refs_; }
+    ULONG Release() override
+    {
+        const auto count = --refs_;
+        if (count == 0) delete this;
+        return count;
+    }
+    HRESULT GetSize(uint64_t* size) override
+    {
+        if (!size) return E_POINTER;
+        *size = data_.size();
+        return S_OK;
+    }
+    HRESULT StartAccess(BMDBufferAccessFlags) override { return S_OK; }
+    HRESULT EndAccess(BMDBufferAccessFlags) override { return S_OK; }
+    HRESULT SetInterfaceProvider(REFIID, IUnknown*) override { return E_NOTIMPL; }
     long GetWidth() override { return width; }
     long GetHeight() override { return height; }
     long GetRowBytes() override { return stride_; }
@@ -46,6 +73,9 @@ public:
     HRESULT SetAncillaryData(IDeckLinkVideoFrameAncillary*) override { return E_NOTIMPL; }
 
 private:
+    ~MutableFrame() = default;
+
+    std::atomic<ULONG> refs_{1};
     int stride_;
     BMDPixelFormat format_;
     BMDFrameFlags flags_;
@@ -53,6 +83,71 @@ private:
 };
 
 using Frame = IDeckLinkVideoFrame_v14_2_1;
+
+// Presents a frame implemented by a current-API host as a v14.2.1 frame. The
+// bytes are copied once, because the host may unmap its buffer after EndAccess.
+class HostFrame final : public Com<IDeckLinkVideoFrame_v14_2_1> {
+public:
+    explicit HostFrame(IDeckLinkVideoFrame* frame) : frame_(retain(frame)) {}
+
+    HRESULT QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        if (same_id(iid, IID_IDeckLinkVideoFrame_v14_2_1) || same_id(iid, unknown_id)) {
+            *out = static_cast<IDeckLinkVideoFrame_v14_2_1*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return frame_->QueryInterface(iid, out);
+    }
+    long GetWidth() override { return frame_->GetWidth(); }
+    long GetHeight() override { return frame_->GetHeight(); }
+    long GetRowBytes() override { return frame_->GetRowBytes(); }
+    BMDPixelFormat GetPixelFormat() override { return frame_->GetPixelFormat(); }
+    BMDFrameFlags GetFlags() override { return frame_->GetFlags(); }
+    HRESULT GetTimecode(BMDTimecodeFormat format, IDeckLinkTimecode** out) override
+    {
+        return frame_->GetTimecode(format, out);
+    }
+    HRESULT GetAncillaryData(IDeckLinkVideoFrameAncillary** out) override { return frame_->GetAncillaryData(out); }
+    HRESULT GetBytes(void** out) override
+    {
+        if (!out) return E_POINTER;
+        if (data_.empty()) {
+            void* buffer_ptr = nullptr;
+            if (frame_->QueryInterface(IID_IDeckLinkVideoBuffer, &buffer_ptr) != S_OK || !buffer_ptr) return E_FAIL;
+            OwnedCom<IDeckLinkVideoBuffer> buffer(static_cast<IDeckLinkVideoBuffer*>(buffer_ptr));
+            void* bytes = nullptr;
+            if (buffer->StartAccess(bmdBufferAccessRead) != S_OK) return E_FAIL;
+            const auto size = static_cast<size_t>(frame_->GetRowBytes()) * frame_->GetHeight();
+            if (buffer->GetBytes(&bytes) == S_OK && bytes)
+                data_.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size);
+            buffer->EndAccess(bmdBufferAccessRead);
+            if (data_.empty()) return E_FAIL;
+        }
+        *out = data_.data();
+        return S_OK;
+    }
+
+private:
+    std::shared_ptr<IDeckLinkVideoFrame> frame_;
+    std::vector<uint8_t> data_;
+};
+
+OwnedCom<Frame> adopt(IDeckLinkVideoFrame* host)
+{
+    void* legacy = nullptr;
+    if (host->QueryInterface(IID_IDeckLinkVideoFrame_v14_2_1, &legacy) == S_OK && legacy)
+        return OwnedCom<Frame>(static_cast<Frame*>(legacy));
+    return OwnedCom<Frame>(new HostFrame(host));
+}
+
+OwnedCom<IUnknown> identity(IUnknown* object)
+{
+    void* unknown = nullptr;
+    if (!object || object->QueryInterface(unknown_id, &unknown) != S_OK) return nullptr;
+    return OwnedCom<IUnknown>(static_cast<IUnknown*>(unknown));
+}
 
 bool valid_frame_format(BMDPixelFormat format, long stride)
 {
@@ -111,11 +206,40 @@ struct FrameCompletion {
     const void* output = nullptr;
     Frame* frame = nullptr;
     int64_t time = 0;
+    const IUnknown* host = nullptr; // identity of the frame given to a current-API callback
 };
 
 thread_local FrameCompletion completing_frame;
 
-class Output final : public DeviceInterface<IDeckLinkOutput_v14_2_1, IDeckLinkOutput_v10_11, IDeckLinkOutput_v11_4> {
+// Lets a current-API callback receive completions from the v14.2.1 pipeline.
+class CompletionAdapter final : public Com<IDeckLinkVideoOutputCallback_v14_2_1> {
+public:
+    explicit CompletionAdapter(IDeckLinkVideoOutputCallback* callback) : callback_(retain(callback)) {}
+
+    HRESULT QueryInterface(REFIID iid, void** out) override
+    {
+        return query(iid, out, IID_IDeckLinkVideoOutputCallback_v14_2_1);
+    }
+    HRESULT ScheduledFrameCompleted(Frame* frame, BMDOutputFrameCompletionResult result) override
+    {
+        void* current = nullptr;
+        if (frame->QueryInterface(IID_IDeckLinkVideoFrame, &current) != S_OK || !current) return E_FAIL;
+        OwnedCom<IDeckLinkVideoFrame> host(static_cast<IDeckLinkVideoFrame*>(current));
+        const auto id = identity(host.get());
+        const auto saved = completing_frame.host;
+        completing_frame.host = id.get();
+        const auto reply = callback_->ScheduledFrameCompleted(host.get(), result);
+        completing_frame.host = saved;
+        return reply;
+    }
+    HRESULT ScheduledPlaybackHasStopped() override { return callback_->ScheduledPlaybackHasStopped(); }
+
+private:
+    std::shared_ptr<IDeckLinkVideoOutputCallback> callback_;
+};
+
+class Output final : public DeviceInterface<IDeckLinkOutput_v14_2_1, IDeckLinkOutput_v10_11, IDeckLinkOutput_v11_4,
+                                            IDeckLinkOutput> {
 public:
     Output(IDeckLink* device, VideoStatus& status) : DeviceInterface(device), status_(status) {}
     ~Output() override { DisableVideoOutput(); }
@@ -147,6 +271,7 @@ public:
         return mode_iterator(out, true);
     }
     HRESULT SetScreenPreviewCallback(IDeckLinkScreenPreviewCallback_v14_2_1*) override { return E_NOTIMPL; }
+    HRESULT SetScreenPreviewCallback(IDeckLinkScreenPreviewCallback*) override { return E_NOTIMPL; }
 
     HRESULT EnableVideoOutput(BMDDisplayMode mode, BMDVideoOutputFlags flags) override
     {
@@ -196,7 +321,52 @@ public:
         *out = new MutableFrame(stride, format, flags);
         return S_OK;
     }
+    HRESULT CreateVideoFrame(int32_t w, int32_t h, int32_t stride, BMDPixelFormat format,
+                             BMDFrameFlags flags, IDeckLinkMutableVideoFrame** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (w != width || h != height || !valid_frame_format(format, stride)) return E_INVALIDARG;
+        *out = new MutableFrame(stride, format, flags);
+        return S_OK;
+    }
+    // Frames always use emulator-owned buffers.
+    HRESULT CreateVideoFrameWithBuffer(int32_t, int32_t, int32_t, BMDPixelFormat, BMDFrameFlags,
+                                       IDeckLinkVideoBuffer*, IDeckLinkMutableVideoFrame**) override
+    {
+        return E_NOTIMPL;
+    }
+    HRESULT RowBytesForPixelFormat(BMDPixelFormat format, int32_t w, int32_t* out) override
+    {
+        if (!out) return E_POINTER;
+        if (w != width) return E_INVALIDARG;
+        switch (format) {
+        case bmdFormat8BitYUV: *out = row_bytes; return S_OK;
+        case bmdFormat10BitYUV: *out = ((width + 47) / 48) * 128; return S_OK;
+        default: return E_INVALIDARG;
+        }
+    }
     HRESULT CreateAncillaryData(BMDPixelFormat, IDeckLinkVideoFrameAncillary**) override { return E_NOTIMPL; }
+
+    HRESULT DisplayVideoFrameSync(IDeckLinkVideoFrame* frame) override
+    {
+        if (!frame) return E_INVALIDARG;
+        const auto adapted = adopt(frame);
+        return DisplayVideoFrameSync(adapted.get());
+    }
+    HRESULT ScheduleVideoFrame(IDeckLinkVideoFrame* frame, BMDTimeValue time,
+                               BMDTimeValue duration, BMDTimeScale scale) override
+    {
+        if (!frame) return E_INVALIDARG;
+        const auto adapted = adopt(frame);
+        return ScheduleVideoFrame(adapted.get(), time, duration, scale);
+    }
+    HRESULT SetScheduledFrameCompletionCallback(IDeckLinkVideoOutputCallback* callback) override
+    {
+        if (!callback) return SetScheduledFrameCompletionCallback(static_cast<IDeckLinkVideoOutputCallback_v14_2_1*>(nullptr));
+        const OwnedCom<IDeckLinkVideoOutputCallback_v14_2_1> adapter(new CompletionAdapter(callback));
+        return SetScheduledFrameCompletionCallback(adapter.get());
+    }
 
     HRESULT DisplayVideoFrameSync(Frame* frame) override
     {
@@ -467,6 +637,17 @@ public:
                          static_cast<long long>(result == S_OK ? *phase : 0),
                          static_cast<long long>(result == S_OK ? *ticks : 0), static_cast<unsigned>(result));
         return result;
+    }
+    HRESULT GetFrameCompletionReferenceTimestamp(IDeckLinkVideoFrame* frame, BMDTimeScale scale,
+                                                  BMDTimeValue* time) override
+    {
+        if (!frame || !time) return E_POINTER;
+        const auto id = identity(frame);
+        const auto& completion = completing_frame;
+        if (completion.output != this || !completion.host || completion.host != id.get()) return E_FAIL;
+        if (scale <= 0) return E_INVALIDARG;
+        *time = rescale(completion.time, ns_per_second, scale);
+        return S_OK;
     }
     HRESULT GetFrameCompletionReferenceTimestamp(Frame* frame, BMDTimeScale scale,
                                                   BMDTimeValue* time) override
@@ -757,6 +938,11 @@ IDeckLinkOutput_v10_11* legacy_output(IDeckLinkOutput_v14_2_1* object)
 }
 
 IDeckLinkOutput_v11_4* output_v11_4(IDeckLinkOutput_v14_2_1* object)
+{
+    return static_cast<Output*>(object);
+}
+
+IDeckLinkOutput* current_output(IDeckLinkOutput_v14_2_1* object)
 {
     return static_cast<Output*>(object);
 }

@@ -2,6 +2,7 @@
 #include "../ipc/ipc.hpp"
 
 #include <array>
+#include <atomic>
 #include <thread>
 #include <condition_variable>
 #include <iostream>
@@ -102,6 +103,86 @@ private:
     IDeckLinkOutput_v14_2_1* output_;
     BMDTimeValue next_time_;
     int refill_count_;
+};
+
+// A current-API host: frames and callbacks implemented against the 16.x interfaces.
+class CurrentFrame final : public IDeckLinkVideoFrame, public IDeckLinkVideoBuffer {
+public:
+    CurrentFrame() : data_(row_bytes * height, 0x33) {}
+    HRESULT QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (same_id(iid, unknown_id) || same_id(iid, IID_IDeckLinkVideoFrame))
+            *out = static_cast<IDeckLinkVideoFrame*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoBuffer)) *out = static_cast<IDeckLinkVideoBuffer*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG AddRef() override { return ++refs_; }
+    ULONG Release() override
+    {
+        const auto count = --refs_;
+        if (count == 0) delete this;
+        return count;
+    }
+    long GetWidth() override { return width; }
+    long GetHeight() override { return height; }
+    long GetRowBytes() override { return row_bytes; }
+    BMDPixelFormat GetPixelFormat() override { return bmdFormat8BitYUV; }
+    BMDFrameFlags GetFlags() override { return bmdFrameFlagDefault; }
+    HRESULT GetTimecode(BMDTimecodeFormat, IDeckLinkTimecode**) override { return E_NOTIMPL; }
+    HRESULT GetAncillaryData(IDeckLinkVideoFrameAncillary**) override { return E_NOTIMPL; }
+    HRESULT GetBytes(void** out) override { *out = data_.data(); return S_OK; }
+    HRESULT GetSize(uint64_t* size) override { *size = data_.size(); return S_OK; }
+    HRESULT StartAccess(BMDBufferAccessFlags) override { return S_OK; }
+    HRESULT EndAccess(BMDBufferAccessFlags) override { return S_OK; }
+
+private:
+    ~CurrentFrame() = default;
+    std::atomic<ULONG> refs_{1};
+    std::vector<uint8_t> data_;
+};
+
+class CurrentPlayout final : public Com<IDeckLinkVideoOutputCallback> {
+public:
+    explicit CurrentPlayout(IDeckLinkOutput* output) : output_(output) {}
+    HRESULT QueryInterface(REFIID iid, void** out) override { return query(iid, out, IID_IDeckLinkVideoOutputCallback); }
+    HRESULT ScheduledFrameCompleted(IDeckLinkVideoFrame* frame, BMDOutputFrameCompletionResult result) override
+    {
+        BMDTimeValue time = 0;
+        if (result == bmdOutputFrameCompleted && output_->GetFrameCompletionReferenceTimestamp(frame, 1000, &time) == S_OK)
+            ++timestamped;
+        ++completed;
+        return S_OK;
+    }
+    HRESULT ScheduledPlaybackHasStopped() override { ++stopped; return S_OK; }
+    std::atomic<int> completed{0}, timestamped{0}, stopped{0};
+
+private:
+    IDeckLinkOutput* output_;
+};
+
+class CurrentCapture final : public Com<IDeckLinkInputCallback> {
+public:
+    HRESULT QueryInterface(REFIID iid, void** out) override { return query(iid, out, IID_IDeckLinkInputCallback); }
+    HRESULT VideoInputFormatChanged(BMDVideoInputFormatChangedEvents, IDeckLinkDisplayMode*,
+                                    BMDDetectedVideoInputFormatFlags) override { return S_OK; }
+    HRESULT VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDeckLinkAudioInputPacket* audio) override
+    {
+        void* buffer_ptr = nullptr;
+        require(frame && audio && frame->QueryInterface(IID_IDeckLinkVideoBuffer, &buffer_ptr) == S_OK,
+                "current capture frame must expose a video buffer");
+        OwnedCom<IDeckLinkVideoBuffer> buffer(static_cast<IDeckLinkVideoBuffer*>(buffer_ptr));
+        void* bytes = nullptr;
+        require(buffer->StartAccess(bmdBufferAccessRead) == S_OK && buffer->GetBytes(&bytes) == S_OK && bytes &&
+                static_cast<const uint8_t*>(bytes)[1] == 180, "current capture buffer unreadable");
+        buffer->EndAccess(bmdBufferAccessRead);
+        ++captured;
+        return S_OK;
+    }
+    std::atomic<int> captured{0};
 };
 
 // Stands in for a viewer: attaches to the output's shared memory, which stays
@@ -339,6 +420,46 @@ int main()
     require(output->StopScheduledPlayback(600, nullptr, 24) == E_INVALIDARG &&
             std::chrono::steady_clock::now() - stop_start < std::chrono::seconds(1) &&
             output->DisableVideoOutput() == S_OK, "distant stop must not block");
+
+    // Current (16.x) interfaces.
+    const auto current_output = interface<IDeckLinkOutput>(device.get(), IID_IDeckLinkOutput);
+    const auto current_input = interface<IDeckLinkInput>(device.get(), IID_IDeckLinkInput);
+    OwnedCom<CurrentCapture> current_capture(new CurrentCapture);
+    require(current_input->SetCallback(current_capture.get()) == S_OK &&
+            current_input->EnableVideoInput(bmdModeHD1080p25, bmdFormat8BitYUV, bmdVideoInputFlagDefault) == S_OK &&
+            current_input->StartStreams() == S_OK, "could not start current capture");
+    for (int i = 0; i < 200 && current_capture->captured < 2; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    require(current_capture->captured >= 2 && current_input->StopStreams() == S_OK &&
+            current_input->DisableVideoInput() == S_OK, "current capture stalled");
+    require(interface<IDeckLinkInput_v11_5_1>(device.get(), IID_IDeckLinkInput_v11_5_1).get() != nullptr,
+            "v11.5.1 input missing");
+
+    OwnedCom<CurrentPlayout> current_playout(new CurrentPlayout(current_output.get()));
+    IDeckLinkMutableVideoFrame* created = nullptr;
+    int32_t current_stride = 0;
+    require(current_output->RowBytesForPixelFormat(bmdFormat8BitYUV, width, &current_stride) == S_OK &&
+            current_stride == row_bytes &&
+            current_output->CreateVideoFrame(width, height, row_bytes, bmdFormat8BitYUV, bmdFrameFlagDefault,
+                                             &created) == S_OK, "current frame creation failed");
+    OwnedCom<IDeckLinkMutableVideoFrame> created_frame(created);
+    OwnedCom<CurrentFrame> host_frame(new CurrentFrame);
+    require(current_output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
+            current_output->SetScheduledFrameCompletionCallback(current_playout.get()) == S_OK,
+            "could not enable current playout");
+    Viewer current_viewer;
+    require(current_output->ScheduleVideoFrame(created_frame.get(), 0, 1, 24) == S_OK &&
+            current_output->ScheduleVideoFrame(host_frame.get(), 1, 1, 24) == S_OK &&
+            current_output->StartScheduledPlayback(0, 24, 1.0) == S_OK, "could not start current playout");
+    for (int i = 0; i < 300 && current_playout->completed < 2; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    require(current_playout->completed == 2 && current_playout->timestamped == 2 &&
+            current_output->StopScheduledPlayback(0, nullptr, 0) == S_OK &&
+            current_output->DisableVideoOutput() == S_OK &&
+            current_output->SetScheduledFrameCompletionCallback(
+                static_cast<IDeckLinkVideoOutputCallback*>(nullptr)) == S_OK, "current playout failed");
+    require(current_viewer.frames() == 2, "current playout must publish both frames");
+    require(current_viewer.last_frame()[0] == 0x33, "host-implemented frame bytes not published");
 
     std::cout << "Full-duplex DeckLink SDK smoke test passed\n";
 }

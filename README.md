@@ -2,7 +2,9 @@
 
 A virtual full-duplex DeckLink device for macOS and Linux. It provides the DeckLink ABI used
 by the FFmpeg DeckLink driver (`IDeckLinkInput_v14_2_1` and `IDeckLinkOutput_v14_2_1`)
-and by DaVinci Resolve. It is plain C++17 and runs on its own. A viewer can attach to the
+and by DaVinci Resolve. Input and output are available as the current SDK 16.x interfaces
+(`IDeckLinkInput`, `IDeckLinkOutput`, including frames read through `IDeckLinkVideoBuffer`)
+and as the v14.2.1, v11.5.1 (input), v11.4 (output) and v10.11 interfaces. It is plain C++17 and runs on its own. A viewer can attach to the
 output over shared memory (see [Output viewer protocol](#output-viewer-protocol)).
 
 | Direction (from the application's view) | Signal |

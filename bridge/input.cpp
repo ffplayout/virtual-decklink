@@ -10,7 +10,11 @@
 
 namespace {
 
-class InputFrame final : public Com<IDeckLinkVideoInputFrame_v14_2_1> {
+// Serves both frame generations: v14.2.1 hosts read the bytes from the frame,
+// current hosts query IDeckLinkVideoBuffer.
+class InputFrame final : public IDeckLinkVideoInputFrame_v14_2_1,
+                         public IDeckLinkVideoInputFrame,
+                         public IDeckLinkVideoBuffer {
 public:
     InputFrame(int64_t index, int64_t hardware_ns)
         : index_(index), hardware_ns_(hardware_ns), data_(row_bytes * height)
@@ -20,13 +24,35 @@ public:
 
     HRESULT QueryInterface(REFIID iid, void** out) override
     {
-        if (out && same_id(iid, IID_IDeckLinkVideoFrame_v14_2_1)) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (same_id(iid, unknown_id) || same_id(iid, IID_IDeckLinkVideoInputFrame))
+            *out = static_cast<IDeckLinkVideoInputFrame*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoFrame)) *out = static_cast<IDeckLinkVideoFrame*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoBuffer)) *out = static_cast<IDeckLinkVideoBuffer*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoInputFrame_v14_2_1))
+            *out = static_cast<IDeckLinkVideoInputFrame_v14_2_1*>(this);
+        else if (same_id(iid, IID_IDeckLinkVideoFrame_v14_2_1))
             *out = static_cast<IDeckLinkVideoFrame_v14_2_1*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return query(iid, out, IID_IDeckLinkVideoInputFrame_v14_2_1);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
     }
+    ULONG AddRef() override { return ++refs_; }
+    ULONG Release() override
+    {
+        const auto count = --refs_;
+        if (count == 0) delete this;
+        return count;
+    }
+    HRESULT GetSize(uint64_t* size) override
+    {
+        if (!size) return E_POINTER;
+        *size = data_.size();
+        return S_OK;
+    }
+    HRESULT StartAccess(BMDBufferAccessFlags) override { return S_OK; }
+    HRESULT EndAccess(BMDBufferAccessFlags) override { return S_OK; }
     long GetWidth() override { return width; }
     long GetHeight() override { return height; }
     long GetRowBytes() override { return row_bytes; }
@@ -59,6 +85,9 @@ public:
     }
 
 private:
+    ~InputFrame() = default;
+
+    std::atomic<ULONG> refs_{1};
     int64_t index_;
     int64_t hardware_ns_;
     std::vector<uint8_t> data_;
@@ -91,7 +120,8 @@ private:
     std::array<int16_t, samples_per_frame * 2> data_{};
 };
 
-class Input final : public DeviceInterface<IDeckLinkInput_v14_2_1, IDeckLinkInput_v10_11> {
+class Input final : public DeviceInterface<IDeckLinkInput_v14_2_1, IDeckLinkInput_v10_11, IDeckLinkInput_v11_5_1,
+                                           IDeckLinkInput> {
 public:
     Input(IDeckLink* device, VideoStatus& status) : DeviceInterface(device), status_(status) {}
     ~Input() override { StopStreams(); }
@@ -117,6 +147,7 @@ public:
         return mode_iterator(out);
     }
     HRESULT SetScreenPreviewCallback(IDeckLinkScreenPreviewCallback_v14_2_1*) override { return E_NOTIMPL; }
+    HRESULT SetScreenPreviewCallback(IDeckLinkScreenPreviewCallback*) override { return E_NOTIMPL; }
 
     HRESULT EnableVideoInput(BMDDisplayMode mode, BMDPixelFormat format, BMDVideoInputFlags flags) override
     {
@@ -126,6 +157,13 @@ public:
         video_ = true;
         status_.input_enabled = true;
         return S_OK;
+    }
+    // Frames are always emulator-owned, so an allocator provider is ignored.
+    HRESULT EnableVideoInputWithAllocatorProvider(BMDDisplayMode mode, BMDPixelFormat format,
+                                                  BMDVideoInputFlags flags,
+                                                  IDeckLinkVideoBufferAllocatorProvider*) override
+    {
+        return EnableVideoInput(mode, format, flags);
     }
     HRESULT DisableVideoInput() override
     {
@@ -181,6 +219,10 @@ public:
     HRESULT PauseStreams() override { return StopStreams(); }
     HRESULT FlushStreams() override { return S_OK; }
     HRESULT SetCallback(IDeckLinkInputCallback_v14_2_1* callback) override
+    {
+        return set_callback(callback);
+    }
+    HRESULT SetCallback(IDeckLinkInputCallback* callback) override
     {
         return set_callback(callback);
     }
@@ -270,6 +312,16 @@ IDeckLinkInput_v14_2_1* make_input(IDeckLink* device, VideoStatus& status) { ret
 void destroy_input(IDeckLinkInput_v14_2_1* object) { delete static_cast<Input*>(object); }
 
 IDeckLinkInput_v10_11* legacy_input(IDeckLinkInput_v14_2_1* object)
+{
+    return static_cast<Input*>(object);
+}
+
+IDeckLinkInput_v11_5_1* input_v11_5_1(IDeckLinkInput_v14_2_1* object)
+{
+    return static_cast<Input*>(object);
+}
+
+IDeckLinkInput* current_input(IDeckLinkInput_v14_2_1* object)
 {
     return static_cast<Input*>(object);
 }

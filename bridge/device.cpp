@@ -243,7 +243,10 @@ public:
         if (same_id(iid, IID_IDeckLinkInput_v10_11)) *out = legacy_input(input_.get());
         else if (same_id(iid, IID_IDeckLinkOutput_v10_11)) *out = legacy_output(output_.get());
         else if (same_id(iid, IID_IDeckLinkOutput_v11_4)) *out = output_v11_4(output_.get());
+        else if (same_id(iid, IID_IDeckLinkInput_v11_5_1)) *out = input_v11_5_1(input_.get());
+        else if (same_id(iid, IID_IDeckLinkInput)) *out = current_input(input_.get());
         else if (same_id(iid, IID_IDeckLinkInput_v14_2_1)) *out = input_.get();
+        else if (same_id(iid, IID_IDeckLinkOutput)) *out = current_output(output_.get());
         else if (same_id(iid, IID_IDeckLinkOutput_v14_2_1)) *out = output_.get();
         else if (same_id(iid, IID_IDeckLinkConfiguration_v10_11)) *out = static_cast<IDeckLinkConfiguration_v10_11*>(&config_);
         else if (same_id(iid, IID_IDeckLinkConfiguration_v15_3_1)) *out = static_cast<IDeckLinkConfiguration_v15_3_1*>(&config_);

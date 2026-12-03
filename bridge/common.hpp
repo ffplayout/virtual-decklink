@@ -5,6 +5,7 @@
 #include <DeckLinkAPI_v14_2_1.h>
 #include <DeckLinkAPI_v15_3_1.h>
 #include <DeckLinkAPIVideoInput_v10_11.h>
+#include <DeckLinkAPIVideoInput_v11_5_1.h>
 #include <DeckLinkAPIVideoOutput_v10_11.h>
 #include <DeckLinkAPIVideoOutput_v11_4.h>
 
@@ -155,5 +156,8 @@ void destroy_input(IDeckLinkInput_v14_2_1*);
 void destroy_output(IDeckLinkOutput_v14_2_1*);
 
 IDeckLinkInput_v10_11* legacy_input(IDeckLinkInput_v14_2_1*);
+IDeckLinkInput_v11_5_1* input_v11_5_1(IDeckLinkInput_v14_2_1*);
+IDeckLinkInput* current_input(IDeckLinkInput_v14_2_1*);
 IDeckLinkOutput_v10_11* legacy_output(IDeckLinkOutput_v14_2_1*);
 IDeckLinkOutput_v11_4* output_v11_4(IDeckLinkOutput_v14_2_1*);
+IDeckLinkOutput* current_output(IDeckLinkOutput_v14_2_1*);
