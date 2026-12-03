@@ -93,20 +93,8 @@ make pkg           # writes build/virtual-decklink-<version>.pkg
 make uninstall-pkg # runs the uninstall script above
 ```
 
-Without signing credentials the package is not signed or notarized, so Gatekeeper asks
-for confirmation (right-click, Open). `scripts/package-macos.sh` signs and notarizes
-when these variables are set:
-
-| Variable | Purpose |
-| --- | --- |
-| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` | Base64 `.p12` with the Developer ID Application identity |
-| `APPLE_SIGNING_IDENTITY` | Name or SHA-1 of that identity |
-| `APPLE_INSTALLER_CERTIFICATE`, `APPLE_INSTALLER_CERTIFICATE_PASSWORD` | Developer ID Installer identity, unless it is already in the first `.p12` |
-| `APPLE_API_KEY_ID`, `APPLE_API_PRIVATE_KEY`, `APPLE_ISSUER_ID` | App Store Connect API key for notarization |
-
-The release workflow (`.github/workflows/release.yml`) builds, signs and notarizes the
-installer and attaches it to the GitHub release when you push a `vX.Y.Z` tag. The
-version comes from the `VERSION` file.
+Release packages are signed and notarized. A package you build yourself is unsigned,
+so Gatekeeper asks for confirmation (right-click, Open).
 
 ## Test with DaVinci Resolve on macOS
 
