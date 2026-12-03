@@ -17,9 +17,9 @@ class InputFrame final : public IDeckLinkVideoInputFrame_v14_2_1,
                          public IDeckLinkVideoBuffer {
 public:
     InputFrame(int64_t index, int64_t hardware_ns)
-        : index_(index), hardware_ns_(hardware_ns), data_(row_bytes * height)
+        : index_(index), hardware_ns_(hardware_ns), data_(new uint8_t[size_t{row_bytes} * height])
     {
-        emu_test_video(data_.data());
+        emu_test_video(data_.get());
     }
 
     HRESULT QueryInterface(REFIID iid, void** out) override
@@ -48,7 +48,7 @@ public:
     HRESULT GetSize(uint64_t* size) override
     {
         if (!size) return E_POINTER;
-        *size = data_.size();
+        *size = size_t{row_bytes} * height;
         return S_OK;
     }
     HRESULT StartAccess(BMDBufferAccessFlags) override { return S_OK; }
@@ -61,7 +61,7 @@ public:
     HRESULT GetBytes(void** out) override
     {
         if (!out) return E_POINTER;
-        *out = data_.data();
+        *out = data_.get();
         return S_OK;
     }
     HRESULT GetTimecode(BMDTimecodeFormat, IDeckLinkTimecode**) override { return E_NOTIMPL; }
@@ -90,7 +90,7 @@ private:
     std::atomic<ULONG> refs_{1};
     int64_t index_;
     int64_t hardware_ns_;
-    std::vector<uint8_t> data_;
+    std::unique_ptr<uint8_t[]> data_; // fully overwritten by emu_test_video
 };
 
 class AudioPacket final : public Com<IDeckLinkAudioInputPacket> {
