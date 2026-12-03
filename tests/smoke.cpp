@@ -1,13 +1,13 @@
 #include "common.hpp"
+#include "../ipc/ipc.hpp"
 
 #include <array>
 #include <thread>
 #include <condition_variable>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -104,6 +104,36 @@ private:
     int refill_count_;
 };
 
+// Stands in for a viewer: attaches to the output's shared memory, which stays
+// mapped after the output is disabled.
+class Viewer {
+public:
+    Viewer() : reader_(vdl::ipc::Reader::open(vdl::ipc::configured_name()))
+    {
+        require(reader_ != nullptr, "viewer could not attach to the output");
+        reader_->heartbeat();
+    }
+    uint64_t frames() const { return reader_->video_published(); }
+    uint64_t samples() const { return reader_->audio_written(); }
+    std::vector<uint8_t> last_frame()
+    {
+        std::vector<uint8_t> data(vdl::ipc::video_frame_bytes);
+        uint64_t next = 0;
+        require(reader_->read_video(data.data(), &next), "viewer could not read the newest frame");
+        return data;
+    }
+    std::vector<int16_t> audio()
+    {
+        std::vector<int16_t> data(samples() * 2);
+        uint64_t position = 0;
+        require(reader_->read_audio(&position, data.data(), samples()) == samples(), "viewer could not read audio");
+        return data;
+    }
+
+private:
+    std::unique_ptr<vdl::ipc::Reader> reader_;
+};
+
 template<class T>
 OwnedCom<T> interface(IDeckLink* device, REFIID iid)
 {
@@ -116,6 +146,8 @@ OwnedCom<T> interface(IDeckLink* device, REFIID iid)
 
 int main()
 {
+    const auto ipc_name = "/vdl-smoke-" + std::to_string(getpid());
+    require(setenv("DECKLINK_EMU_IPC", ipc_name.c_str(), 1) == 0, "could not set shared memory name");
     OwnedCom<IDeckLinkIterator> iterator(CreateDeckLinkIteratorInstance());
     require(bool(iterator), "could not create device iterator");
     IDeckLink* raw = nullptr;
@@ -138,6 +170,7 @@ int main()
             output->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType16bitInteger, 2,
                                       bmdAudioOutputStreamTimestamped) == S_OK &&
             output->SetScheduledFrameCompletionCallback(playout.get()) == S_OK, "could not enable playout");
+    Viewer viewer;
 
     require(status->GetInt(bmdDeckLinkStatusBusy, &busy) == S_OK &&
             busy == (bmdDeviceCaptureBusy | bmdDevicePlaybackBusy), "device must report both active directions");
@@ -176,26 +209,16 @@ int main()
     require(input->StopStreams() == S_OK && input->SetCallback(nullptr) == S_OK, "could not stop capture");
     require(capture->clock_changed, "capture clock must update between frames");
 
-    const std::filesystem::path dir(std::getenv("DECKLINK_EMU_OUTPUT"));
-    const auto video_file = dir / "video.uyvy";
-    const auto audio_file = dir / "audio.s16le";
-    const auto frame_bytes = row_bytes * height;
-    require(std::filesystem::file_size(video_file) == 3 * frame_bytes, "incorrect recorded video size");
-    require(std::filesystem::file_size(audio_file) == 3 * samples_per_frame * sample_bytes,
-            "incorrect recorded audio size");
-    std::ifstream video(video_file, std::ios::binary);
-    require(video.get() == 0x5a && video.seekg(frame_bytes + 1).get() == 16 &&
-            video.seekg(2 * frame_bytes).get() == 0x5a, "incorrect recorded video or gap fill");
-    std::ifstream audio(audio_file, std::ios::binary);
-    require(audio.get() == 0xd2 && audio.get() == 0x04 &&
-            audio.seekg(samples_per_frame * sample_bytes).get() == 0 &&
-            audio.seekg(2 * samples_per_frame * sample_bytes).get() == 0xd2,
-            "incorrect recorded audio or gap fill");
-    const auto v210_dir = dir / "v210";
-    require(setenv("DECKLINK_EMU_OUTPUT", v210_dir.c_str(), 1) == 0, "could not set v210 output path");
+    require(viewer.frames() == 3 && viewer.samples() == 3 * samples_per_frame,
+            "incorrect published frame and sample counts");
+    require(viewer.last_frame()[0] == 0x5a, "incorrect published video");
+    const auto played = viewer.audio();
+    require(played[0] == 1234 && played[2 * samples_per_frame] == 0 && played[4 * samples_per_frame] == 1234,
+            "incorrect published audio or gap fill");
     require(output->SetScheduledFrameCompletionCallback(nullptr) == S_OK &&
             output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputVANC) == S_OK,
             "could not enable 1080p24 playout");
+    Viewer v210_viewer;
     require(output->DisableAudioOutput() == S_OK &&
             output->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger, 16,
                                       bmdAudioOutputStreamContinuousDontResample) == S_OK,
@@ -224,22 +247,18 @@ int main()
             output->StartScheduledPlayback(5, 24, 1.0) == S_OK &&
             output->StopScheduledPlayback(6, nullptr, 24) == S_OK &&
             output->DisableVideoOutput() == S_OK, "could not record 1080p24 v210 frame");
-    std::ifstream converted(v210_dir / "video.uyvy", std::ios::binary);
-    require(std::filesystem::file_size(v210_dir / "video.uyvy") == frame_bytes &&
-            converted.get() == 16 && converted.get() == 32 && converted.get() == 48,
+    const auto converted = v210_viewer.last_frame();
+    require(v210_viewer.frames() == 1 && converted[0] == 16 && converted[1] == 32 && converted[2] == 48,
             "incorrect v210-to-UYVY conversion");
-    std::ifstream stereo(v210_dir / "audio.s16le", std::ios::binary);
-    require(std::filesystem::file_size(v210_dir / "audio.s16le") == 4 &&
-            stereo.get() == 0xd2 && stereo.get() == 0x04 && stereo.get() == 0xd7 && stereo.get() == 0xf6,
-            "incorrect stereo PCM conversion");
+    const auto stereo = v210_viewer.audio();
+    require(stereo.size() == 2 && stereo[0] == 1234 && stereo[1] == -2345, "incorrect stereo PCM conversion");
 
-    const auto clock_dir = dir / "clock";
-    require(setenv("DECKLINK_EMU_OUTPUT", clock_dir.c_str(), 1) == 0 &&
-            output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
+    require(output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
             output->DisableAudioOutput() == S_OK &&
             output->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType16bitInteger, 2,
                                       bmdAudioOutputStreamTimestamped) == S_OK,
-            "could not enable clock regression recording");
+            "could not enable clock regression output");
+    Viewer clock_viewer;
     constexpr int64_t resolve_video_time = 13195233548831;
     constexpr int64_t distant_audio_time = 4294967296000;
     require(output->ScheduleVideoFrame(frame.get(), resolve_video_time, 1, 24) == S_OK &&
@@ -251,33 +270,29 @@ int main()
             output->StartScheduledPlayback(0, 24, 1.0) == S_OK &&
             output->StopScheduledPlayback(2, nullptr, 24) == S_OK &&
             output->DisableVideoOutput() == S_OK, "could not play frames on differing clock origins");
-    require(std::filesystem::file_size(clock_dir / "video.uyvy") == 2 * frame_bytes &&
-            std::filesystem::file_size(clock_dir / "audio.s16le") == (2000 + samples_per_frame) * sample_bytes,
+    const auto clock_audio = clock_viewer.audio();
+    require(clock_viewer.frames() == 2 && clock_audio.size() == 2 * (2000 + samples_per_frame) &&
+            clock_audio[0] == 1234 && clock_audio[2 * 2000] == 1234,
             "out-of-range timestamps must preserve video and audio cadence");
-    std::ifstream clock_audio(clock_dir / "audio.s16le", std::ios::binary);
-    require(clock_audio.get() == 0xd2 && clock_audio.seekg(2000 * sample_bytes).get() == 0xd2,
-            "audio payload must survive clock alignment");
 
-    const auto idle_dir = dir / "idle";
-    require(setenv("DECKLINK_EMU_OUTPUT", idle_dir.c_str(), 1) == 0 &&
-            output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
+    require(output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
             output->StartScheduledPlayback(0, 24, 1.0) == S_OK, "could not start idle regression playback");
+    Viewer idle_viewer;
     std::this_thread::sleep_for(std::chrono::milliseconds(170));
     require(output->ScheduleVideoFrame(frame.get(), resolve_video_time, 1, 24) == S_OK &&
             output->ScheduleVideoFrame(frame.get(), resolve_video_time + 1, 1, 24) == S_OK &&
             output->StopScheduledPlayback(10, nullptr, 24) == S_OK &&
             output->DisableVideoOutput() == S_OK, "could not play frames after idle");
-    require(std::filesystem::file_size(idle_dir / "video.uyvy") == 2 * frame_bytes,
+    require(idle_viewer.frames() == 2,
             "starting after idle must not write leading black frames");
 
-    const auto video_only_dir = dir / "video-only";
-    require(setenv("DECKLINK_EMU_OUTPUT", video_only_dir.c_str(), 1) == 0 &&
-            setenv("VIRTUAL_DECKLINK_VIDEO_ONLY", "1", 1) == 0 &&
+    require(setenv("VIRTUAL_DECKLINK_VIDEO_ONLY", "1", 1) == 0 &&
             output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
             output->DisableAudioOutput() == S_OK &&
             output->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType16bitInteger, 2,
                                       bmdAudioOutputStreamTimestamped) == S_OK,
             "could not configure video-only diagnosis");
+    Viewer video_only_viewer;
     accepted = 0;
     require(output->ScheduleAudioSamples(pcm.data(), samples_per_frame, 0, sample_rate, &accepted) == S_OK &&
             accepted == samples_per_frame &&
@@ -287,20 +302,18 @@ int main()
             output->StopScheduledPlayback(1, nullptr, 24) == S_OK &&
             output->DisableVideoOutput() == S_OK && unsetenv("VIRTUAL_DECKLINK_VIDEO_ONLY") == 0,
             "video-only output did not accept both audio paths");
-    require(std::filesystem::file_size(video_only_dir / "video.uyvy") == frame_bytes &&
-            std::filesystem::file_size(video_only_dir / "audio.s16le") == 0,
+    require(video_only_viewer.frames() == 1 && video_only_viewer.samples() == 0,
             "video-only diagnosis must record video without audio");
 
-    const auto refill_dir = dir / "refill";
     constexpr int initial_frames = 8;
     constexpr int total_frames = 24;
     const auto resolve_output = interface<IDeckLinkOutput_v11_4>(device.get(), IID_IDeckLinkOutput_v11_4);
     OwnedCom<Playout> refilling(new Playout(output.get(), resolve_video_time + initial_frames,
                                             total_frames - initial_frames));
-    require(setenv("DECKLINK_EMU_OUTPUT", refill_dir.c_str(), 1) == 0 &&
-            resolve_output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
+    require(resolve_output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
             resolve_output->SetScheduledFrameCompletionCallback(refilling.get()) == S_OK,
             "could not configure completion-driven playback");
+    Viewer refill_viewer;
     for (int i = 0; i < initial_frames; ++i) {
         require(resolve_output->ScheduleVideoFrame(frame.get(), resolve_video_time + i, 1, 24) == S_OK,
                 "could not schedule initial video frames");
@@ -316,12 +329,10 @@ int main()
             resolve_output->SetScheduledFrameCompletionCallback(nullptr) == S_OK,
             "completion-driven playback stalled");
     require(refilling->stopped == 1 &&
-            std::filesystem::file_size(refill_dir / "video.uyvy") == total_frames * frame_bytes,
+            refill_viewer.frames() == total_frames,
             "completion-driven playback must record every refilled frame");
 
-    const auto stop_dir = dir / "stop";
-    require(setenv("DECKLINK_EMU_OUTPUT", stop_dir.c_str(), 1) == 0 &&
-            output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
+    require(output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
             output->ScheduleVideoFrame(frame.get(), 600, 1, 24) == S_OK &&
             output->StartScheduledPlayback(0, 24, 1.0) == S_OK, "could not start distant-frame playback");
     const auto stop_start = std::chrono::steady_clock::now();

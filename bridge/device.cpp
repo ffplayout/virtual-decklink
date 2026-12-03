@@ -359,19 +359,6 @@ public:
 
 } // namespace
 
-extern "C" uint32_t emu_local_time_ms()
-{
-    const auto now = std::chrono::system_clock::now();
-    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  now.time_since_epoch())
-                                  .count();
-    const auto seconds = static_cast<std::time_t>(milliseconds / 1000);
-    std::tm local{};
-    localtime_r(&seconds, &local);
-    return static_cast<uint32_t>((local.tm_hour * 60 * 60 + local.tm_min * 60 + local.tm_sec) * 1000 +
-                                 milliseconds % 1000);
-}
-
 HRESULT get_mode(BMDDisplayMode mode, IDeckLinkDisplayMode** out)
 {
     if (!out) return E_POINTER;

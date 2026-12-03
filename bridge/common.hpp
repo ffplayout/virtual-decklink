@@ -15,28 +15,8 @@
 #include <limits>
 #include <memory>
 
-constexpr int width = 1920;
-constexpr int height = 1080;
-constexpr int row_bytes = width * 2;
-constexpr int fps = 25;
-constexpr int sample_rate = 48000;
-constexpr int samples_per_frame = sample_rate / fps;
-constexpr int sample_bytes = 4;
-constexpr int64_t ns_per_second = 1000000000;
-constexpr int64_t frame_ns = ns_per_second / fps;
-
-struct Recording;
-extern "C" {
-int64_t emu_clock_ns();
-uint32_t emu_local_time_ms();
-void emu_test_video(uint8_t* dst);
-void emu_test_audio(int16_t* dst);
-void emu_v210_to_uyvy(const uint8_t* src, size_t stride, uint8_t* dst);
-Recording* emu_recording_open();
-bool emu_record_video(Recording*, uint64_t slot, const uint8_t*, size_t stride);
-bool emu_record_audio(Recording*, uint64_t first, const uint8_t*, size_t count);
-bool emu_recording_close(Recording*);
-}
+#include "media.hpp"
+#include "sink.hpp"
 
 #ifdef __APPLE__
 using DeckString = CFStringRef;

@@ -1,18 +1,18 @@
 # virtual-decklink
 
-A virtual full-duplex DeckLink device for macOS and Linux. The Rust core generates
-the test signal and records what an application sends to the output. The C++ adapter
-provides the DeckLink ABI used by the FFmpeg DeckLink driver
-(`IDeckLinkInput_v14_2_1` and `IDeckLinkOutput_v14_2_1`) and by DaVinci Resolve.
+A virtual full-duplex DeckLink device for macOS and Linux. It provides the DeckLink ABI used
+by the FFmpeg DeckLink driver (`IDeckLinkInput_v14_2_1` and `IDeckLinkOutput_v14_2_1`)
+and by DaVinci Resolve. It is plain C++17 and runs on its own. A viewer can attach to the
+output over shared memory (see [Output viewer protocol](#output-viewer-protocol)).
 
 | Direction (from the application's view) | Signal |
 | --- | --- |
 | DeckLink input | Colour bars in 1080p25 UYVY with a running local clock (`HH:MM:SS:mmm`, white on black, lower third) and a 1 kHz stereo test tone |
-| DeckLink output | Timed recording of 1080p24/25 and stereo PCM (48 kHz, 16 bit). v210 is recorded as UYVY. |
+| DeckLink output | Accepts 1080p24/25 and audio, converts it to UYVY and stereo PCM (48 kHz, 16 bit) and publishes it to an attached viewer. Without a viewer the data is discarded. |
 
 ## Build and test
 
-You need Rust 1.99 or later, Make and a C++17 compiler. The required DeckLink SDK
+You need Make and a C++17 compiler. The required DeckLink SDK
 headers are included in `third_party/decklink-sdk`; see
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Set `SDK_ROOT=/path/to/sdk` to build
 against a full SDK instead.
@@ -23,7 +23,7 @@ make test
 ```
 
 The SDK test uses input and output at the same time. It checks the test signal, the
-audio/video timestamps, the output callbacks and the recorded files. The library is
+audio/video timestamps, the output callbacks and the data published to a viewer. The library is
 written to `build/libDeckLinkAPI.dylib` (macOS) or `build/libDeckLinkAPI.so` (Linux).
 
 ## Connect FFmpeg
@@ -48,27 +48,25 @@ FFmpeg should list `virtual-decklink` under `-sources decklink` and `-sinks deck
 This command receives the test signal and plays it back through the virtual device.
 
 ```sh
-capture_dir="$(mktemp -d)"
-DECKLINK_EMU_OUTPUT="$capture_dir" ./ffmpeg -nostdin \
+./ffmpeg -nostdin \
   -f decklink -format_code Hp25 -raw_format uyvy422 -i virtual-decklink \
   -t 2 -map 0:v:0 -map 0:a:0 -c:v wrapped_avframe -pix_fmt uyvy422 \
   -c:a pcm_s16le -ac 2 -f decklink -preroll 0.1 virtual-decklink
 ```
 
 To play an existing clip, replace the DeckLink input with `-i clip.mov` and add
-`-vf scale=1920:1080,fps=25 -ar 48000` to the output options if needed. Use a new
-output folder for every recording. Without `DECKLINK_EMU_OUTPUT` the emulator writes to
-`./decklink-output`. When the macOS app starts from its app bundle, each recording gets
-its own folder under `${TMPDIR}/virtual-decklink`. At 1080p25 the files take about
-104 MB per second.
+`-vf scale=1920:1080,fps=25 -ar 48000` to the output options if needed.
 
-A regular FFmpeg build can wrap the two raw files into a playable file.
+## Output viewer protocol
 
-```sh
-ffmpeg -f rawvideo -pixel_format uyvy422 -video_size 1920x1080 -framerate 25 \
-  -i "$capture_dir/video.uyvy" -f s16le -ar 48000 -ac 2 \
-  -i "$capture_dir/audio.s16le" -c:v libx264 -pix_fmt yuv420p -c:a aac capture.mp4
-```
+While an output is enabled, the emulator creates a POSIX shared-memory object
+(`/virtual-decklink`, or the name in `DECKLINK_EMU_IPC`; `off` disables it). It holds the
+newest video frames (UYVY 8 bit, 1920x1080) and a ring of stereo PCM16 audio at 48 kHz.
+The layout and a reference reader and writer are in [`ipc/ipc.hpp`](ipc/ipc.hpp).
+
+The emulator never waits for a viewer. It copies frames and audio only while a viewer
+calls `Reader::heartbeat()` at least every two seconds. Otherwise it just counts them.
+The viewer itself is not part of this repository yet.
 
 ## macOS installer
 
@@ -106,7 +104,7 @@ when these variables are set:
 
 The release workflow (`.github/workflows/release.yml`) builds, signs and notarizes the
 installer and attaches it to the GitHub release when you push a `vX.Y.Z` tag. The
-version comes from `Cargo.toml`.
+version comes from the `VERSION` file.
 
 ## Test with DaVinci Resolve on macOS
 

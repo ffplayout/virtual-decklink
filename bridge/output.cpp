@@ -70,7 +70,7 @@ bool valid_frame(Frame* frame)
            valid_frame_format(frame->GetPixelFormat(), frame->GetRowBytes());
 }
 
-// The recording format is stereo PCM16, even when the host sends embedded
+// The output format is stereo PCM16, even when the host sends embedded
 // multichannel audio or 32-bit samples.
 std::vector<uint8_t> stereo_pcm(const void* buffer, uint32_t count,
                                 uint32_t channels, BMDAudioSampleType type)
@@ -156,11 +156,12 @@ public:
             return E_INVALIDARG;
         }
         std::lock_guard lock(mutex_);
-        if (recording_ || stopping_) return E_FAIL;
+        if (sink_ || stopping_) return E_FAIL;
         failed_ = false;
-        recording_ = emu_recording_open();
-        if (!recording_) return E_FAIL;
+        sink_ = emu_sink_open();
+        if (!sink_) return E_FAIL;
         rate_ = mode == bmdModeHD1080p24 ? 24 : fps;
+        emu_sink_set_rate(sink_, rate_);
         status_.output_mode = mode;
         trace_ = std::getenv("VIRTUAL_DECKLINK_TRACE") != nullptr;
         return S_OK;
@@ -170,16 +171,16 @@ public:
     {
         std::unique_lock lock(mutex_);
         if (stopping_ || worker_.get_id() == std::this_thread::get_id()) return E_FAIL;
-        if (!recording_) return S_OK;
+        if (!sink_) return S_OK;
         halt(lock, -1, -1);
-        const auto ok = emu_recording_close(recording_);
-        recording_ = nullptr;
+        emu_sink_close(sink_);
+        sink_ = nullptr;
         status_.output_mode = bmdModeUnknown;
         status_.output_format = bmdFormatUnspecified;
         next_recorded_frame_ = 0;
         next_recorded_sample_ = 0;
-        recording_shift_ = 0;
-        return ok && !failed_ ? S_OK : E_FAIL;
+        sink_shift_ = 0;
+        return failed_ ? E_FAIL : S_OK;
     }
 
     HRESULT SetVideoOutputFrameMemoryAllocator(IDeckLinkMemoryAllocator_v14_2_1* allocator) override
@@ -205,7 +206,7 @@ public:
             return E_INVALIDARG;
         }
         std::lock_guard lock(mutex_);
-        if (!recording_ || stopping_ || failed_) return E_FAIL;
+        if (!sink_ || stopping_ || failed_) return E_FAIL;
         failed_ = !write_frame(frame);
         return failed_ ? E_FAIL : S_OK;
     }
@@ -218,7 +219,7 @@ public:
         frame->AddRef();
         OwnedCom<Frame> owned(frame);
         std::lock_guard lock(mutex_);
-        if (!recording_ || stopping_ || failed_ || video_count_ >= 120) return E_FAIL;
+        if (!sink_ || stopping_ || failed_ || video_count_ >= 120) return E_FAIL;
         const auto period = ns_per_second / rate_;
         if (rescale(duration, scale, ns_per_second) != period) return E_INVALIDARG;
         const auto at = running_ ? packet_deadline(source, period, video_clock_)
@@ -286,15 +287,14 @@ public:
         if (!buffer) return E_POINTER;
         if (count > 5 * sample_rate) return E_INVALIDARG;
         std::lock_guard lock(mutex_);
-        if (!audio_enabled_ || !recording_ || stopping_ || failed_) return E_FAIL;
+        if (!audio_enabled_ || !sink_ || stopping_ || failed_) return E_FAIL;
         if (discard_audio_) {
             if (written) *written = count;
             return S_OK;
         }
         const auto pcm = stereo_pcm(buffer, count, audio_channels_, audio_type_);
-        std::lock_guard recording_lock(recording_mutex_);
-        failed_ = !emu_record_audio(recording_, next_recorded_sample_, pcm.data(), count);
-        if (failed_) return E_FAIL;
+        std::lock_guard sink_lock(sink_mutex_);
+        emu_sink_audio(sink_, next_recorded_sample_, reinterpret_cast<const uint8_t*>(pcm.data()), count);
         next_recorded_sample_ += count;
         if (written) *written = count;
         return S_OK;
@@ -314,7 +314,7 @@ public:
         if (!buffer) return E_POINTER;
         if (count > 5 * sample_rate) return E_INVALIDARG;
         std::lock_guard lock(mutex_);
-        if (!audio_enabled_ || !recording_ || stopping_ || failed_ ||
+        if (!audio_enabled_ || !sink_ || stopping_ || failed_ ||
             audio_count_ + count > 5 * sample_rate)
             return E_FAIL;
         const auto continuous = audio_stream_ != bmdAudioOutputStreamTimestamped;
@@ -368,7 +368,7 @@ public:
     {
         if (time < 0 || scale <= 0 || speed != 1.0) return E_INVALIDARG;
         std::lock_guard lock(mutex_);
-        if (!recording_ || running_ || stopping_ || failed_) return E_FAIL;
+        if (!sink_ || running_ || stopping_ || failed_) return E_FAIL;
         origin_ = rescale(time, scale, ns_per_second);
         if (trace_) {
             std::fprintf(stderr, "Virtual DeckLink playback start: origin=%lld ns, queued video=%u, audio=%u\n",
@@ -412,7 +412,7 @@ public:
         if (time < 0 || scale < 0 || (time != 0 && scale == 0)) return E_INVALIDARG;
         std::unique_lock lock(mutex_);
         if (stopping_ || worker_.get_id() == std::this_thread::get_id()) return E_FAIL;
-        if (!recording_) return E_FAIL;
+        if (!sink_) return E_FAIL;
         const auto now = stream_now();
         const auto requested = time == 0 ? now : rescale(time, scale, ns_per_second);
         if (running_ && requested - now > playback_window) {
@@ -442,7 +442,7 @@ public:
         if (!time || !speed) return E_POINTER;
         if (scale <= 0) return E_INVALIDARG;
         std::lock_guard lock(mutex_);
-        if (!recording_) return E_FAIL;
+        if (!sink_) return E_FAIL;
         *time = running_ ? rescale(stream_now(), ns_per_second, scale) : 0;
         *speed = running_ ? 1.0 : 0.0;
         if (trace_ && traced_stream_queries_++ < 16)
@@ -511,11 +511,11 @@ private:
             if (!clock.rebased && !video_clock_.rebased && !audio_clock_.rebased) {
                 // Keep the playout deadline on the live clock. The file should
                 // resume after its last recorded sample, without idle padding.
-                std::lock_guard recording_lock(recording_mutex_);
+                std::lock_guard sink_lock(sink_mutex_);
                 const auto video_end = static_cast<__int128>(next_recorded_frame_) * ns_per_second / rate_;
                 const auto audio_end = static_cast<__int128>(next_recorded_sample_) * ns_per_second / sample_rate;
                 const auto file_end = std::max(video_end, audio_end);
-                recording_shift_ = std::max(recording_shift_,
+                sink_shift_ = std::max(sink_shift_,
                     static_cast<int64_t>(std::max<__int128>(0, mapped - origin_ - file_end)));
             }
             if (trace_ && !clock.rebased)
@@ -529,8 +529,8 @@ private:
 
     bool write_frame(Frame* frame, int64_t relative = -1)
     {
-        std::lock_guard lock(recording_mutex_);
-        const auto position = std::max<int64_t>(0, relative - recording_shift_);
+        std::lock_guard lock(sink_mutex_);
+        const auto position = std::max<int64_t>(0, relative - sink_shift_);
         const auto slot = static_cast<uint64_t>(
             (static_cast<__int128>(position) * rate_ + ns_per_second / 2) / ns_per_second);
         const auto next = std::max(slot, next_recorded_frame_);
@@ -546,7 +546,7 @@ private:
             stride = row_bytes;
         }
         status_.output_format = format;
-        if (!emu_record_video(recording_, next, bytes, stride)) return false;
+        emu_sink_video(sink_, next, bytes, stride);
         next_recorded_frame_ = next + 1;
         return true;
     }
@@ -662,7 +662,7 @@ private:
                 failed_ |= !ok;
             }
         }
-        // On a recording error, unblock applications waiting on completion callbacks.
+        // On an output error, unblock applications waiting on completion callbacks.
         if (failed_ && !stopping_) {
             auto pending = std::move(queue_);
             queue_.clear();
@@ -693,30 +693,29 @@ private:
             if (relative < 0) return true;
             return write_frame(item.frame.get(), relative);
         }
-        std::lock_guard lock(recording_mutex_);
-        const auto start = audio_sample_at(relative - recording_shift_);
+        std::lock_guard lock(sink_mutex_);
+        const auto start = audio_sample_at(relative - sink_shift_);
         auto count = item.audio.size() / sample_bytes;
         if (audio_end >= 0) {
-            const auto remaining = std::max<int64_t>(0, audio_sample_at(audio_end - origin_ - recording_shift_) - start);
+            const auto remaining = std::max<int64_t>(0, audio_sample_at(audio_end - origin_ - sink_shift_) - start);
             count = std::min(count, static_cast<size_t>(remaining));
         }
         const auto skip = start < 0 ? std::min<size_t>(static_cast<size_t>(-start), count) : 0;
         if (skip == count) return true;
         const auto first = static_cast<uint64_t>(std::max<int64_t>(start, 0));
-        if (!emu_record_audio(recording_, first, item.audio.data() + skip * sample_bytes, count - skip))
-            return false;
+        emu_sink_audio(sink_, first, item.audio.data() + skip * sample_bytes, count - skip);
         next_recorded_sample_ = std::max(next_recorded_sample_, first + count - skip);
         return true;
     }
 
     VideoStatus& status_;
     std::mutex mutex_;
-    std::mutex recording_mutex_;
+    std::mutex sink_mutex_;
     std::condition_variable changed_;
     std::thread worker_;
     std::multimap<int64_t, Scheduled> queue_;
     std::shared_ptr<IDeckLinkVideoOutputCallback_v14_2_1> callback_;
-    Recording* recording_ = nullptr;
+    Sink* sink_ = nullptr;
     std::vector<uint8_t> converted_frame_;
     int rate_ = fps;
     int64_t epoch_ = 0;
@@ -727,7 +726,7 @@ private:
     bool has_shared_offset_ = false;
     int64_t cutoff_ = -1;
     int64_t audio_cutoff_ = -1;
-    int64_t recording_shift_ = 0;
+    int64_t sink_shift_ = 0;
     uint64_t next_recorded_frame_ = 0;
     uint64_t next_recorded_sample_ = 0;
     uint32_t video_count_ = 0;

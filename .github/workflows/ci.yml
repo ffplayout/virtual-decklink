@@ -17,9 +17,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
       - run: make test
       - name: Test framework
         if: runner.os == 'macOS'

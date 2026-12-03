@@ -1,6 +1,6 @@
 UNAME := $(shell uname -s)
 SDK_ROOT ?= third_party/decklink-sdk
-VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+VERSION := $(shell cat VERSION)
 CXXFLAGS ?= -O2 -Wall -Wextra
 CPPFLAGS += -isystem "$(SDK_ROOT)/$(SDK_PLATFORM)/include"
 
@@ -25,24 +25,26 @@ FACTORIES := CreateDeckLinkIteratorInstance CreateDeckLinkIteratorInstance_0004 
              CreateDeckLinkAPIInformationInstance CreateDeckLinkAPIInformationInstance_0001 \
              CreateDeckLinkDiscoveryInstance CreateDeckLinkDiscoveryInstance_0003
 
-BRIDGE := bridge/device.cpp bridge/input.cpp bridge/output.cpp
-RUST_LIB := target/release/libvirtual_decklink.a
+BRIDGE := bridge/device.cpp bridge/input.cpp bridge/output.cpp bridge/media.cpp bridge/sink.cpp
+HEADERS := bridge/common.hpp bridge/media.hpp bridge/sink.hpp ipc/ipc.hpp
 
 .PHONY: all test
 all: $(LIB)
 
-$(RUST_LIB): Cargo.toml src/lib.rs
-	cargo build --release
-
-$(LIB): $(BRIDGE) bridge/common.hpp $(RUST_LIB) Makefile
+$(LIB): $(BRIDGE) $(HEADERS) Makefile
 	@mkdir -p build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -pthread $(BRIDGE) $(RUST_LIB) $(SHARED) $(EXPORTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -pthread $(BRIDGE) $(SHARED) $(EXPORTS) -o "$@"
 
-build/smoke: tests/smoke.cpp bridge/common.hpp $(LIB)
+build/smoke: tests/smoke.cpp $(HEADERS) $(LIB)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -pthread -Ibridge "$<" -Lbuild -lDeckLinkAPI $(SMOKE_LINK) -o "$@"
 
-test: build/smoke
-	@dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; DECKLINK_EMU_OUTPUT="$$dir" ./build/smoke
+build/media-test: tests/media_test.cpp bridge/media.cpp bridge/media.hpp ipc/ipc.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -std=c++17 -Ibridge "$<" bridge/media.cpp -o "$@"
+
+test: build/media-test build/smoke
+	./build/media-test
+	./build/smoke
 
 # FFmpeg includes this source file directly. Staging a stub leaves the SDK
 # intact and makes the linker resolve the factory functions from the emulator.
@@ -73,7 +75,7 @@ $(FRAMEWORK_VERSION)/DeckLinkAPI: $(LIB) bridge/FrameworkInfo.plist
 	ln -sfn Versions/Current/Resources "$(FRAMEWORK)/Resources"
 	codesign --force --sign - "$(FRAMEWORK)"
 
-build/framework-smoke: tests/framework-smoke.cpp bridge/common.hpp Makefile
+build/framework-smoke: tests/framework-smoke.cpp $(HEADERS) Makefile
 	@mkdir -p build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -pthread -Ibridge "$<" -framework CoreFoundation -o "$@"
 

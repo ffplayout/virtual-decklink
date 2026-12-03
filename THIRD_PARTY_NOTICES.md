@@ -96,7 +96,7 @@ DEALINGS IN THE SOFTWARE.
 
 The DeckLink headers are compiled into `DeckLinkAPI.framework` and `libDeckLinkAPI.so`.
 Those files contain only machine-executable object code, which the notice exempts
-from the attribution requirement. The Rust core has no external crate dependencies.
+from the attribution requirement.
 
 "DeckLink" and "Blackmagic Design" are trademarks of Blackmagic Design Pty. Ltd. This
 project is not affiliated with or endorsed by Blackmagic Design.

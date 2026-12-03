@@ -24,16 +24,14 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check tag against Cargo.toml version
+      - name: Check tag against VERSION file
         if: github.event_name == 'push'
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          version=$(cat VERSION)
           [[ $GITHUB_REF_NAME == "v$version" || $GITHUB_REF_NAME == "v$version-"* ]] || {
-            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version." >&2
+            echo "Tag $GITHUB_REF_NAME does not match VERSION file $version." >&2
             exit 1
           }
-      - run: rustup update stable
-      - uses: Swatinem/rust-cache@v2
       - run: make test test-framework
 
       - name: Build, sign and notarize installer
