@@ -23,6 +23,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <csignal>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -50,16 +51,18 @@ struct alignas(64) Header {
     uint32_t sample_rate, channels, video_slots, audio_capacity;
     uint64_t video_offset, video_slot_stride, audio_offset, total_size;
     uint32_t producer_pid;
+    int64_t created_ns;
     alignas(64) std::atomic<uint32_t> frame_rate;
     alignas(64) std::atomic<uint64_t> video_published; // newest frame number + 1, 0 if none
     alignas(64) std::atomic<uint64_t> audio_written;   // total samples per channel written
     alignas(64) std::atomic<int64_t> consumer_heartbeat_ns;
+    alignas(64) std::atomic<uint32_t> closed; // 1 once the producer has shut down; reopen to follow a restart
 };
 
 // Seqlock: seq is odd while the producer writes the slot.
 struct alignas(64) VideoSlot {
     std::atomic<uint64_t> seq;
-    uint64_t frame_plus_one; // 0 while the slot has never been written
+    std::atomic<uint64_t> frame_plus_one; // 0 while the slot has never been written
 };
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<int64_t>::is_always_lock_free &&
@@ -125,10 +128,14 @@ protected:
 
 class Writer : public Mapping {
 public:
-    // Replaces any existing object with this name; returns null on failure.
+    // Returns null on failure, or when a live producer in another process already
+    // owns the name. A stale object left by a dead process is replaced.
     static std::unique_ptr<Writer> create(const std::string& name)
     {
         if (name.empty()) return nullptr;
+        const auto owner = producer_of(name);
+        if (owner != 0 && owner != static_cast<uint32_t>(getpid()) && kill(static_cast<pid_t>(owner), 0) == 0)
+            return nullptr;
         shm_unlink(name.c_str());
         const int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd < 0) return nullptr;
@@ -153,11 +160,17 @@ public:
         h->audio_offset = audio_offset;
         h->total_size = total_size;
         h->producer_pid = static_cast<uint32_t>(getpid());
+        h->created_ns = now_ns();
         h->magic.store(protocol_magic, std::memory_order_release);
         return writer;
     }
 
-    ~Writer() { shm_unlink(name_.c_str()); }
+    ~Writer()
+    {
+        header()->closed.store(1, std::memory_order_release);
+        // Another producer may have replaced the object since; leave that one alone.
+        if (!replaced()) shm_unlink(name_.c_str());
+    }
 
     bool viewer_attached() const
     {
@@ -181,7 +194,7 @@ public:
         auto* dst = slot_data(frame);
         for (uint32_t y = 0; y < video_height; ++y)
             std::memcpy(dst + y * video_row_bytes, data + y * stride, video_row_bytes);
-        s->frame_plus_one = frame + 1;
+        s->frame_plus_one.store(frame + 1, std::memory_order_relaxed);
         s->seq.store(seq + 2, std::memory_order_release);
         h->video_published.store(frame + 1, std::memory_order_release);
     }
@@ -204,6 +217,37 @@ public:
     }
 
 private:
+    // Pid of the producer that owns the named object, or 0 if there is none.
+    static uint32_t producer_of(const std::string& name)
+    {
+        const int fd = shm_open(name.c_str(), O_RDONLY, 0);
+        if (fd < 0) return 0;
+        struct stat info {};
+        uint32_t pid = 0;
+        if (fstat(fd, &info) == 0 && static_cast<uint64_t>(info.st_size) >= total_size) {
+            void* base = mmap(nullptr, sizeof(Header), PROT_READ, MAP_SHARED, fd, 0);
+            if (base != MAP_FAILED) {
+                const auto* h = static_cast<const Header*>(base);
+                if (h->magic.load(std::memory_order_acquire) == protocol_magic) pid = h->producer_pid;
+                munmap(base, sizeof(Header));
+            }
+        }
+        close(fd);
+        return pid;
+    }
+    // True if the name now refers to a different object than the one mapped here.
+    bool replaced() const
+    {
+        const int fd = shm_open(name_.c_str(), O_RDONLY, 0);
+        if (fd < 0) return true;
+        void* base = mmap(nullptr, sizeof(Header), PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (base == MAP_FAILED) return true;
+        const auto* h = static_cast<const Header*>(base);
+        const bool other = h->created_ns != header()->created_ns;
+        munmap(base, sizeof(Header));
+        return other;
+    }
     explicit Writer(std::string name) : name_(std::move(name)) {}
     uint8_t* audio_at(uint64_t sample) const { return audio() + sample % audio_capacity * audio_frame_bytes; }
     std::string name_;
@@ -232,6 +276,8 @@ public:
     uint32_t frame_rate() const { return header()->frame_rate.load(std::memory_order_relaxed); }
     uint64_t video_published() const { return header()->video_published.load(std::memory_order_acquire); }
     uint32_t producer_pid() const { return header()->producer_pid; }
+    // True once the producer has shut down. Reopen the name to follow a restart.
+    bool producer_closed() const { return header()->closed.load(std::memory_order_acquire) != 0; }
     uint64_t audio_written() const { return header()->audio_written.load(std::memory_order_acquire); }
 
     // Call at least every second so the producer keeps copying frames.
@@ -245,7 +291,7 @@ public:
         const auto frame = published - 1;
         auto* s = slot(frame);
         const auto before = s->seq.load(std::memory_order_acquire);
-        if ((before & 1) || s->frame_plus_one != frame + 1) return false;
+        if ((before & 1) || s->frame_plus_one.load(std::memory_order_relaxed) != frame + 1) return false;
         std::memcpy(dst, slot_data(frame), video_frame_bytes);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (s->seq.load(std::memory_order_relaxed) != before) return false;

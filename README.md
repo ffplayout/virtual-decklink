@@ -68,7 +68,10 @@ The layout and a reference reader and writer are in [`ipc/ipc.hpp`](ipc/ipc.hpp)
 
 The emulator never waits for a viewer. It copies frames and audio only while a viewer
 calls `Reader::heartbeat()` at least every two seconds. Otherwise it just counts them.
-The viewer itself is not part of this repository yet.
+Only one process can own the shared-memory name; a second host keeps running without a
+viewer (set `DECKLINK_EMU_IPC` to give it its own name). Each time an output is enabled it
+creates a new object, so a viewer should check `Reader::producer_closed()` and reopen the
+name when it turns true. The viewer itself is not part of this repository yet.
 
 ## macOS installer
 

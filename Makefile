@@ -7,8 +7,8 @@ CPPFLAGS += -isystem "$(SDK_ROOT)/$(SDK_PLATFORM)/include"
 ifeq ($(UNAME),Darwin)
 SDK_PLATFORM := Mac
 LIB := build/libDeckLinkAPI.dylib
-SHARED := -dynamiclib -Wl,-install_name,@rpath/libDeckLinkAPI.dylib -framework CoreFoundation
-SMOKE_LINK := -Wl,-rpath,@loader_path -framework CoreFoundation
+SHARED := -dynamiclib -Wl,-install_name,@rpath/libDeckLinkAPI.dylib -framework CoreFoundation -framework CoreVideo
+SMOKE_LINK := -Wl,-rpath,@loader_path -framework CoreFoundation -framework CoreVideo
 EXPORTS = $(foreach symbol,$(FACTORIES),-Wl$(comma)-exported_symbol$(comma)_$(symbol))
 else ifeq ($(UNAME),Linux)
 SDK_PLATFORM := Linux

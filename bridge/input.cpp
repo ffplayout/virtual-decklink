@@ -196,16 +196,20 @@ public:
         if (!callback_ || (!video_ && !audio_) || stopping_ || worker_.joinable()) return E_FAIL;
         stop_ = false;
         try {
-            worker_ = std::thread(&Input::run, this, emu_clock_ns());
+            // A paused stream resumes at its next frame; stream time is not reset.
+            worker_ = std::thread(&Input::run, this, emu_clock_ns() - next_index_ * frame_ns, next_index_);
         } catch (const std::system_error&) {
             return E_FAIL;
         }
         return S_OK;
     }
-    HRESULT StopStreams() override
+    HRESULT StopStreams() override { return halt(true); }
+    HRESULT PauseStreams() override { return halt(false); }
+    HRESULT halt(bool reset)
     {
         std::unique_lock lock(mutex_);
         if (stopping_ || worker_.get_id() == std::this_thread::get_id()) return E_FAIL;
+        if (reset) next_index_ = 0;
         if (!worker_.joinable()) return S_OK;
         stopping_ = true;
         stop_ = true;
@@ -214,9 +218,9 @@ public:
         worker_.join();
         lock.lock();
         stopping_ = false;
+        if (reset) next_index_ = 0;
         return S_OK;
     }
-    HRESULT PauseStreams() override { return StopStreams(); }
     HRESULT FlushStreams() override { return S_OK; }
     HRESULT SetCallback(IDeckLinkInputCallback_v14_2_1* callback) override
     {
@@ -265,9 +269,8 @@ private:
         return S_OK;
     }
 
-    void run(int64_t epoch)
+    void run(int64_t epoch, int64_t index)
     {
-        int64_t index = 0;
         std::unique_lock lock(mutex_);
         while (!stop_) {
             const auto deadline = epoch + index * frame_ns;
@@ -285,13 +288,18 @@ private:
                 const auto audio = audio_;
                 lock.unlock();
                 if (callback && (video || audio)) {
-                    OwnedCom<InputFrame> frame(video ? new InputFrame(index, epoch + index * frame_ns) : nullptr);
-                    OwnedCom<AudioPacket> packet(audio ? new AudioPacket(index) : nullptr);
-                    (*callback)(frame.get(), packet.get());
+                    try {
+                        OwnedCom<InputFrame> frame(video ? new InputFrame(index, epoch + index * frame_ns) : nullptr);
+                        OwnedCom<AudioPacket> packet(audio ? new AudioPacket(index) : nullptr);
+                        (*callback)(frame.get(), packet.get());
+                    } catch (const std::bad_alloc&) {
+                        // Skip this frame; the next tick tries again.
+                    }
                 }
             }
             lock.lock();
             ++index;
+            next_index_ = index;
         }
     }
 
@@ -304,6 +312,7 @@ private:
     bool audio_ = false;
     bool stop_ = false;
     bool stopping_ = false;
+    int64_t next_index_ = 0;
 };
 
 } // namespace

@@ -9,6 +9,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
+
 namespace {
 
 // Serves both frame generations: v14.2.1 hosts read the bytes from the frame,
@@ -113,23 +117,55 @@ public:
     HRESULT GetBytes(void** out) override
     {
         if (!out) return E_POINTER;
-        if (data_.empty()) {
-            void* buffer_ptr = nullptr;
-            if (frame_->QueryInterface(IID_IDeckLinkVideoBuffer, &buffer_ptr) != S_OK || !buffer_ptr) return E_FAIL;
-            OwnedCom<IDeckLinkVideoBuffer> buffer(static_cast<IDeckLinkVideoBuffer*>(buffer_ptr));
-            void* bytes = nullptr;
-            if (buffer->StartAccess(bmdBufferAccessRead) != S_OK) return E_FAIL;
-            const auto size = static_cast<size_t>(frame_->GetRowBytes()) * frame_->GetHeight();
-            if (buffer->GetBytes(&bytes) == S_OK && bytes)
-                data_.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size);
-            buffer->EndAccess(bmdBufferAccessRead);
-            if (data_.empty()) return E_FAIL;
-        }
+        if (data_.empty() && !copy_buffer() && !copy_pixel_buffer()) return E_FAIL;
         *out = data_.data();
         return S_OK;
     }
 
 private:
+    size_t size() const { return static_cast<size_t>(frame_->GetRowBytes()) * frame_->GetHeight(); }
+
+    bool copy_buffer()
+    {
+        void* buffer_ptr = nullptr;
+        if (frame_->QueryInterface(IID_IDeckLinkVideoBuffer, &buffer_ptr) != S_OK || !buffer_ptr) return false;
+        OwnedCom<IDeckLinkVideoBuffer> buffer(static_cast<IDeckLinkVideoBuffer*>(buffer_ptr));
+        void* bytes = nullptr;
+        if (buffer->StartAccess(bmdBufferAccessRead) != S_OK) return false;
+        if (buffer->GetBytes(&bytes) == S_OK && bytes)
+            data_.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size());
+        buffer->EndAccess(bmdBufferAccessRead);
+        return !data_.empty();
+    }
+
+    // macOS hosts may provide only a CVPixelBuffer.
+    bool copy_pixel_buffer()
+    {
+#ifdef __APPLE__
+        void* mac_ptr = nullptr;
+        if (frame_->QueryInterface(IID_IDeckLinkMacVideoBuffer, &mac_ptr) != S_OK || !mac_ptr) return false;
+        OwnedCom<IDeckLinkMacVideoBuffer> mac(static_cast<IDeckLinkMacVideoBuffer*>(mac_ptr));
+        void* ref = nullptr;
+        if (mac->CreateCVPixelBufferRef(&ref) != S_OK || !ref) return false;
+        auto pixels = static_cast<CVPixelBufferRef>(ref);
+        if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+            const auto* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixels));
+            const auto stride = CVPixelBufferGetBytesPerRow(pixels);
+            const auto rows = static_cast<size_t>(frame_->GetHeight());
+            const auto row = static_cast<size_t>(frame_->GetRowBytes());
+            if (base && CVPixelBufferGetHeight(pixels) >= rows && stride >= row) {
+                data_.resize(row * rows);
+                for (size_t y = 0; y < rows; ++y) std::memcpy(data_.data() + y * row, base + y * stride, row);
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+        }
+        CVPixelBufferRelease(pixels);
+        return !data_.empty();
+#else
+        return false;
+#endif
+    }
+
     std::shared_ptr<IDeckLinkVideoFrame> frame_;
     std::vector<uint8_t> data_;
 };

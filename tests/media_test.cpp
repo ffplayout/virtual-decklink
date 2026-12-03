@@ -1,6 +1,8 @@
 #include "media.hpp"
 #include "../ipc/ipc.hpp"
 
+#include <sys/wait.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -77,8 +79,22 @@ void test_ipc()
     require(samples[0] == 0 && samples[19] == 0 && samples[20] == 0 && samples[21] == 1 && samples[219] == 199,
             "audio gap must be silent and payload intact");
 
-    reader.reset();
+    require(!reader->producer_closed(), "a running producer must not be reported as closed");
+    const auto child = fork();
+    if (child == 0) _exit(vdl::ipc::Writer::create(name) == nullptr ? 0 : 1);
+    int status = -1;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "a second process must not take over a live output");
+
     writer.reset();
+    require(reader->producer_closed(), "viewer must see the producer close");
+    require(vdl::ipc::Reader::open(name) == nullptr, "shared memory must be removed on close");
+
+    auto first = vdl::ipc::Writer::create(name);
+    auto second = vdl::ipc::Writer::create(name);
+    first.reset();
+    require(vdl::ipc::Reader::open(name) != nullptr, "closing a replaced writer must keep the new object");
+    second.reset();
     require(vdl::ipc::Reader::open(name) == nullptr, "shared memory must be removed on close");
 }
 

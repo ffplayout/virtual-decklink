@@ -1,6 +1,9 @@
 #include "common.hpp"
 #include "../ipc/ipc.hpp"
 
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
 #include <array>
 #include <atomic>
 #include <thread>
@@ -144,6 +147,55 @@ private:
     std::atomic<ULONG> refs_{1};
     std::vector<uint8_t> data_;
 };
+
+#ifdef __APPLE__
+// A host frame that only exposes a CVPixelBuffer.
+class PixelBufferFrame final : public IDeckLinkVideoFrame, public IDeckLinkMacVideoBuffer {
+public:
+    HRESULT QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (same_id(iid, unknown_id) || same_id(iid, IID_IDeckLinkVideoFrame))
+            *out = static_cast<IDeckLinkVideoFrame*>(this);
+        else if (same_id(iid, IID_IDeckLinkMacVideoBuffer)) *out = static_cast<IDeckLinkMacVideoBuffer*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG AddRef() override { return ++refs_; }
+    ULONG Release() override
+    {
+        const auto count = --refs_;
+        if (count == 0) delete this;
+        return count;
+    }
+    long GetWidth() override { return width; }
+    long GetHeight() override { return height; }
+    long GetRowBytes() override { return row_bytes; }
+    BMDPixelFormat GetPixelFormat() override { return bmdFormat8BitYUV; }
+    BMDFrameFlags GetFlags() override { return bmdFrameFlagDefault; }
+    HRESULT GetTimecode(BMDTimecodeFormat, IDeckLinkTimecode**) override { return E_NOTIMPL; }
+    HRESULT GetAncillaryData(IDeckLinkVideoFrameAncillary**) override { return E_NOTIMPL; }
+    HRESULT CreateCVPixelBufferRef(void** out) override
+    {
+        CVPixelBufferRef pixels = nullptr;
+        require(CVPixelBufferCreate(nullptr, width, height, kCVPixelFormatType_422YpCbCr8, nullptr, &pixels) ==
+                    kCVReturnSuccess, "could not create pixel buffer");
+        CVPixelBufferLockBaseAddress(pixels, 0);
+        const auto stride = CVPixelBufferGetBytesPerRow(pixels);
+        for (int y = 0; y < height; ++y)
+            std::memset(static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pixels)) + y * stride, 0x44, row_bytes);
+        CVPixelBufferUnlockBaseAddress(pixels, 0);
+        *out = pixels;
+        return S_OK;
+    }
+
+private:
+    ~PixelBufferFrame() = default;
+    std::atomic<ULONG> refs_{1};
+};
+#endif
 
 class CurrentPlayout final : public Com<IDeckLinkVideoOutputCallback> {
 public:
@@ -460,6 +512,14 @@ int main()
                 static_cast<IDeckLinkVideoOutputCallback*>(nullptr)) == S_OK, "current playout failed");
     require(current_viewer.frames() == 2, "current playout must publish both frames");
     require(current_viewer.last_frame()[0] == 0x33, "host-implemented frame bytes not published");
+#ifdef __APPLE__
+    OwnedCom<PixelBufferFrame> pixel_frame(new PixelBufferFrame);
+    require(current_output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK, "re-enable failed");
+    Viewer pixel_viewer;
+    require(current_output->DisplayVideoFrameSync(pixel_frame.get()) == S_OK &&
+            pixel_viewer.last_frame()[0] == 0x44 && current_output->DisableVideoOutput() == S_OK,
+            "CVPixelBuffer-only host frame not published");
+#endif
 
     std::cout << "Full-duplex DeckLink SDK smoke test passed\n";
 }
