@@ -130,3 +130,8 @@ Restart Resolve and look for **Virtual DeckLink** under **Preferences → System
 and Audio I/O**. The emulator provides the v10.11 video interfaces that Resolve 21.1.2
 queries and the v14.2.1 interfaces that FFmpeg uses. For video output it supports
 1080p24 and 1080p25 with UYVY or v210.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). The vendored Blackmagic
+DeckLink SDK headers keep their own notices; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
