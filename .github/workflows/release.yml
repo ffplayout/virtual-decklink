@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9A-Za-z]*'
+  workflow_dispatch:
+    inputs:
+      require_signed:
+        description: Fail unless the installer is signed and notarized
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  macos:
+    name: macOS installer
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check tag against Cargo.toml version
+        if: github.event_name == 'push'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [[ $GITHUB_REF_NAME == "v$version" || $GITHUB_REF_NAME == "v$version-"* ]] || {
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version." >&2
+            exit 1
+          }
+      - run: rustup update stable
+      - uses: Swatinem/rust-cache@v2
+      - run: make test test-framework
+
+      - name: Build, sign and notarize installer
+        timeout-minutes: 300
+        env:
+          REQUIRE_SIGNED: ${{ github.event_name == 'push' || inputs.require_signed }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_ISSUER_ID: ${{ vars.APPLE_ISSUER_ID }}
+        run: |
+          if [[ $REQUIRE_SIGNED == true ]]; then export REQUIRE_SIGNED=1; else unset REQUIRE_SIGNED; fi
+          make pkg
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: virtual-decklink-pkg
+          path: build/virtual-decklink-*.pkg
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push'
+    needs: macos
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: virtual-decklink-pkg
+          path: dist
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          flags=(--repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes)
+          if [[ $RELEASE_TAG == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" "${flags[@]}" dist/*.pkg

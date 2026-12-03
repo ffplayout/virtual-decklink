@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Virtual DeckLink</title>
+    <options customize="never" require-scripts="false" hostArchitectures="@ARCH@"/>
+    <domains enable_anyUser="false" enable_localSystem="true"/>
+    <welcome file="welcome.html"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="org.virtual-decklink.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="org.virtual-decklink.pkg" visible="false">
+        <pkg-ref id="org.virtual-decklink.pkg"/>
+    </choice>
+    <pkg-ref id="org.virtual-decklink.pkg" version="@VERSION@" onConclusion="none">component.pkg</pkg-ref>
+</installer-gui-script>

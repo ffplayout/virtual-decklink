@@ -1,0 +1,11 @@
+[package]
+name = "virtual-decklink"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,5 @@
+/target/
+/build/
+/decklink-output/
+/Blackmagic DeckLink SDK/
+.DS_Store

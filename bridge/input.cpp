@@ -1,0 +1,275 @@
+#include "common.hpp"
+
+#include <array>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+namespace {
+
+class InputFrame final : public Com<IDeckLinkVideoInputFrame_v14_2_1> {
+public:
+    InputFrame(int64_t index, int64_t hardware_ns)
+        : index_(index), hardware_ns_(hardware_ns), data_(row_bytes * height)
+    {
+        emu_test_video(data_.data());
+    }
+
+    HRESULT QueryInterface(REFIID iid, void** out) override
+    {
+        if (out && same_id(iid, IID_IDeckLinkVideoFrame_v14_2_1)) {
+            *out = static_cast<IDeckLinkVideoFrame_v14_2_1*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return query(iid, out, IID_IDeckLinkVideoInputFrame_v14_2_1);
+    }
+    long GetWidth() override { return width; }
+    long GetHeight() override { return height; }
+    long GetRowBytes() override { return row_bytes; }
+    BMDPixelFormat GetPixelFormat() override { return bmdFormat8BitYUV; }
+    BMDFrameFlags GetFlags() override { return bmdFrameFlagDefault; }
+    HRESULT GetBytes(void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = data_.data();
+        return S_OK;
+    }
+    HRESULT GetTimecode(BMDTimecodeFormat, IDeckLinkTimecode**) override { return E_NOTIMPL; }
+    HRESULT GetAncillaryData(IDeckLinkVideoFrameAncillary**) override { return E_NOTIMPL; }
+    HRESULT GetStreamTime(BMDTimeValue* time, BMDTimeValue* duration, BMDTimeScale scale) override
+    {
+        if (!time || !duration) return E_POINTER;
+        if (scale <= 0) return E_INVALIDARG;
+        *time = rescale(index_, fps, scale);
+        *duration = rescale(index_ + 1, fps, scale) - *time;
+        return S_OK;
+    }
+    HRESULT GetHardwareReferenceTimestamp(BMDTimeScale scale, BMDTimeValue* time,
+                                          BMDTimeValue* duration) override
+    {
+        if (!time || !duration) return E_POINTER;
+        if (scale <= 0) return E_INVALIDARG;
+        *time = rescale(hardware_ns_, ns_per_second, scale);
+        *duration = scale / fps;
+        return S_OK;
+    }
+
+private:
+    int64_t index_;
+    int64_t hardware_ns_;
+    std::vector<uint8_t> data_;
+};
+
+class AudioPacket final : public Com<IDeckLinkAudioInputPacket> {
+public:
+    explicit AudioPacket(int64_t index) : index_(index) { emu_test_audio(data_.data()); }
+    HRESULT QueryInterface(REFIID iid, void** out) override
+    {
+        return query(iid, out, IID_IDeckLinkAudioInputPacket);
+    }
+    long GetSampleFrameCount() override { return samples_per_frame; }
+    HRESULT GetBytes(void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = data_.data();
+        return S_OK;
+    }
+    HRESULT GetPacketTime(BMDTimeValue* time, BMDTimeScale scale) override
+    {
+        if (!time) return E_POINTER;
+        if (scale <= 0) return E_INVALIDARG;
+        *time = rescale(index_, fps, scale);
+        return S_OK;
+    }
+
+private:
+    int64_t index_;
+    std::array<int16_t, samples_per_frame * 2> data_{};
+};
+
+class Input final : public DeviceInterface<IDeckLinkInput_v14_2_1, IDeckLinkInput_v10_11> {
+public:
+    Input(IDeckLink* device, VideoStatus& status) : DeviceInterface(device), status_(status) {}
+    ~Input() override { StopStreams(); }
+
+    HRESULT DoesSupportVideoMode(BMDVideoConnection connection, BMDDisplayMode mode,
+                                 BMDPixelFormat format, BMDVideoInputConversionMode conversion,
+                                 BMDSupportedVideoModeFlags, BMDDisplayMode* actual, bool* supported) override
+    {
+        return supports_mode(connection, mode, conversion == bmdNoVideoInputConversion ? format : static_cast<BMDPixelFormat>(-1),
+                             actual, supported);
+    }
+    HRESULT DoesSupportVideoMode(BMDDisplayMode mode, BMDPixelFormat format, BMDVideoInputFlags,
+                                 BMDDisplayModeSupport_v10_11* result, IDeckLinkDisplayMode** actual) override
+    {
+        return supports_legacy_mode(mode, format, result, actual);
+    }
+    HRESULT GetDisplayMode(BMDDisplayMode mode, IDeckLinkDisplayMode** out) override
+    {
+        return get_mode(mode == bmdModeHD1080p25 ? bmdModeHD1080p25 : bmdModeUnknown, out);
+    }
+    HRESULT GetDisplayModeIterator(IDeckLinkDisplayModeIterator** out) override
+    {
+        return mode_iterator(out);
+    }
+    HRESULT SetScreenPreviewCallback(IDeckLinkScreenPreviewCallback_v14_2_1*) override { return E_NOTIMPL; }
+
+    HRESULT EnableVideoInput(BMDDisplayMode mode, BMDPixelFormat format, BMDVideoInputFlags flags) override
+    {
+        if (mode != bmdModeHD1080p25 || format != bmdFormat8BitYUV || flags != bmdVideoInputFlagDefault)
+            return E_INVALIDARG;
+        std::lock_guard lock(mutex_);
+        video_ = true;
+        status_.input_enabled = true;
+        return S_OK;
+    }
+    HRESULT DisableVideoInput() override
+    {
+        std::lock_guard lock(mutex_);
+        video_ = false;
+        status_.input_enabled = false;
+        return S_OK;
+    }
+    HRESULT GetAvailableVideoFrameCount(uint32_t* count) override { return empty_count(count); }
+    // Frames are delivered directly by callback using emulator-owned buffers.
+    HRESULT SetVideoInputFrameMemoryAllocator(IDeckLinkMemoryAllocator_v14_2_1*) override { return S_OK; }
+    HRESULT EnableAudioInput(BMDAudioSampleRate rate, BMDAudioSampleType type, uint32_t channels) override
+    {
+        if (!audio_format(rate, type, channels)) return E_INVALIDARG;
+        std::lock_guard lock(mutex_);
+        audio_ = true;
+        return S_OK;
+    }
+    HRESULT DisableAudioInput() override
+    {
+        std::lock_guard lock(mutex_);
+        audio_ = false;
+        return S_OK;
+    }
+    HRESULT GetAvailableAudioSampleFrameCount(uint32_t* count) override { return empty_count(count); }
+
+    HRESULT StartStreams() override
+    {
+        std::lock_guard lock(mutex_);
+        if (!callback_ || (!video_ && !audio_) || stopping_ || worker_.joinable()) return E_FAIL;
+        stop_ = false;
+        try {
+            worker_ = std::thread(&Input::run, this, emu_clock_ns());
+        } catch (const std::system_error&) {
+            return E_FAIL;
+        }
+        return S_OK;
+    }
+    HRESULT StopStreams() override
+    {
+        std::unique_lock lock(mutex_);
+        if (stopping_ || worker_.get_id() == std::this_thread::get_id()) return E_FAIL;
+        if (!worker_.joinable()) return S_OK;
+        stopping_ = true;
+        stop_ = true;
+        changed_.notify_all();
+        lock.unlock();
+        worker_.join();
+        lock.lock();
+        stopping_ = false;
+        return S_OK;
+    }
+    HRESULT PauseStreams() override { return StopStreams(); }
+    HRESULT FlushStreams() override { return S_OK; }
+    HRESULT SetCallback(IDeckLinkInputCallback_v14_2_1* callback) override
+    {
+        return set_callback(callback);
+    }
+    HRESULT SetCallback(IDeckLinkInputCallback_v11_5_1* callback) override
+    {
+        return set_callback(callback);
+    }
+    HRESULT GetHardwareReferenceClock(BMDTimeScale scale, BMDTimeValue* time,
+                                      BMDTimeValue* phase, BMDTimeValue* ticks) override
+    {
+        return clock_time(scale, time, phase, ticks);
+    }
+
+private:
+    using FrameCallback = std::function<void(InputFrame*, AudioPacket*)>;
+
+    template<class Callback>
+    HRESULT set_callback(Callback* callback)
+    {
+        std::shared_ptr<FrameCallback> replacement;
+        if (callback) {
+            try {
+                replacement = std::make_shared<FrameCallback>(
+                    [callback = retain(callback)](InputFrame* frame, AudioPacket* audio) {
+                        callback->VideoInputFrameArrived(frame, audio);
+                    });
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        std::lock_guard lock(mutex_);
+        callback_.swap(replacement);
+        return S_OK;
+    }
+
+    static HRESULT empty_count(uint32_t* count)
+    {
+        if (!count) return E_POINTER;
+        *count = 0;
+        return S_OK;
+    }
+
+    void run(int64_t epoch)
+    {
+        int64_t index = 0;
+        std::unique_lock lock(mutex_);
+        while (!stop_) {
+            const auto deadline = epoch + index * frame_ns;
+            const auto wait = deadline - emu_clock_ns();
+            if (wait > 0) {
+                changed_.wait_for(lock, std::chrono::nanoseconds(wait));
+                continue;
+            }
+
+            // If the consumer stalls, keep elapsed stream time aligned with the clock.
+            index = (emu_clock_ns() - epoch) / frame_ns;
+            {
+                auto callback = callback_;
+                const auto video = video_;
+                const auto audio = audio_;
+                lock.unlock();
+                if (callback && (video || audio)) {
+                    OwnedCom<InputFrame> frame(video ? new InputFrame(index, epoch + index * frame_ns) : nullptr);
+                    OwnedCom<AudioPacket> packet(audio ? new AudioPacket(index) : nullptr);
+                    (*callback)(frame.get(), packet.get());
+                }
+            }
+            lock.lock();
+            ++index;
+        }
+    }
+
+    VideoStatus& status_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::thread worker_;
+    std::shared_ptr<FrameCallback> callback_;
+    bool video_ = false;
+    bool audio_ = false;
+    bool stop_ = false;
+    bool stopping_ = false;
+};
+
+} // namespace
+
+IDeckLinkInput_v14_2_1* make_input(IDeckLink* device, VideoStatus& status) { return new Input(device, status); }
+void destroy_input(IDeckLinkInput_v14_2_1* object) { delete static_cast<Input*>(object); }
+
+IDeckLinkInput_v10_11* legacy_input(IDeckLinkInput_v14_2_1* object)
+{
+    return static_cast<Input*>(object);
+}
