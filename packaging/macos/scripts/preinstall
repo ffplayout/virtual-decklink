@@ -6,22 +6,6 @@ target=${3:-/}
 target=${target%/}
 frameworks="$target/Library/Frameworks"
 framework="$frameworks/DeckLinkAPI.framework"
-backup="$frameworks/DeckLinkAPI.framework.backup-virtual-decklink"
-our_id=org.virtual-decklink.DeckLinkAPI
 
-[[ -e $framework || -L $framework ]] || exit 0
-
-installed_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
-    "$framework/Resources/Info.plist" 2>/dev/null || true)
-
-if [[ $installed_id == "$our_id" ]]; then
-    rm -rf "$framework"
-    exit 0
-fi
-
-# Keep a foreign framework (for example Blackmagic's) so the uninstaller can restore it.
-if [[ -e $backup || -L $backup ]]; then
-    echo "Backup $backup already exists; refusing to overwrite the installed DeckLink framework." >&2
-    exit 1
-fi
-mv "$framework" "$backup"
+# An existing DeckLink framework, including Blackmagic's, is replaced.
+rm -rf "$framework"

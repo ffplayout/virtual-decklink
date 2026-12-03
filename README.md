@@ -77,13 +77,13 @@ name when it turns true. The viewer itself is not part of this repository yet.
 
 Download `virtual-decklink-<version>.pkg` from the
 [releases](https://github.com/ffplayout/virtual-decklink/releases) and open it. The
-installer places `DeckLinkAPI.framework` in `/Library/Frameworks`. A DeckLink framework
-that is already installed, such as Blackmagic's, is moved to
-`/Library/Frameworks/DeckLinkAPI.framework.backup-virtual-decklink`. The installer
-refuses to run if that backup already exists, so it never overwrites it.
+installer places `DeckLinkAPI.framework` in `/Library/Frameworks` and replaces any
+DeckLink framework that is already there, such as Blackmagic's. Reinstall Desktop Video
+to get the original back.
 
 To uninstall, run the script the installer put on your Mac. It removes the framework,
-restores the backup and forgets the package receipt.
+the script itself and the package receipt. A framework at that path that is not
+Virtual DeckLink's is left alone.
 
 ```sh
 sudo /usr/local/share/virtual-decklink/uninstall.sh

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Removes Virtual DeckLink and restores a DeckLink framework the installer backed up.
+# Removes Virtual DeckLink completely.
 # Run with: sudo /usr/local/share/virtual-decklink/uninstall.sh
 set -euo pipefail
 
@@ -7,7 +7,6 @@ set -euo pipefail
 root=${VIRTUAL_DECKLINK_ROOT:-}
 frameworks="$root/Library/Frameworks"
 framework="$frameworks/DeckLinkAPI.framework"
-backup="$frameworks/DeckLinkAPI.framework.backup-virtual-decklink"
 share="$root/usr/local/share/virtual-decklink"
 our_id=org.virtual-decklink.DeckLinkAPI
 package_id=org.virtual-decklink.pkg
@@ -25,12 +24,6 @@ if [[ $installed_id == "$our_id" ]]; then
     echo "Removed $framework"
 elif [[ -e $framework || -L $framework ]]; then
     echo "Leaving $framework in place: it is not the Virtual DeckLink framework." >&2
-    exit 1
-fi
-
-if [[ -e $backup || -L $backup ]]; then
-    mv "$backup" "$framework"
-    echo "Restored the previous DeckLink framework."
 fi
 
 if [[ -z $root ]]; then
