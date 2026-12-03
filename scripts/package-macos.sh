@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds build/virtual-decklink-<version>.pkg from build/DeckLinkAPI.framework.
+# Packages the DeckLink framework and standalone SDL player for macOS.
 #
 # Signing and notarization are optional. The package is signed when these are set:
 #   APPLE_CERTIFICATE                 Base64 .p12 with a "Developer ID Application" identity
@@ -25,8 +25,11 @@ fi
 
 version=${VERSION:?Set VERSION, for example through make pkg.}
 framework=build/DeckLinkAPI.framework
+player=build/virtual-decklink
+player_license=build/SDL3-LICENSE.txt
 output="build/virtual-decklink-$version.pkg"
 [[ -d $framework ]] || { echo "Run make framework first." >&2; exit 1; }
+[[ -x $player && -f $player_license ]] || { echo "Run make player first." >&2; exit 1; }
 
 work_dir=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/virtual-decklink-pkg.XXXXXX")
 keychain="$work_dir/signing.keychain-db"
@@ -93,18 +96,31 @@ if [[ $can_sign == true ]]; then
 fi
 
 root="$work_dir/root"
-mkdir -p "$root/Library/Frameworks" "$root/usr/local/share/virtual-decklink"
+mkdir -p "$root/Library/Frameworks" "$root/usr/local/bin" "$root/usr/local/share/virtual-decklink"
 ditto "$framework" "$root/Library/Frameworks/DeckLinkAPI.framework"
+install -m 755 "$player" "$root/usr/local/bin/virtual-decklink"
+install -m 644 "$player_license" "$root/usr/local/share/virtual-decklink/SDL3-LICENSE.txt"
 install -m 755 packaging/macos/uninstall.sh "$root/usr/local/share/virtual-decklink/uninstall.sh"
+install -m 644 packaging/macos/scripts/lifecycle.sh "$root/usr/local/share/virtual-decklink/lifecycle.sh"
 xattr -cr "$root"
 
 staged_framework="$root/Library/Frameworks/DeckLinkAPI.framework"
+staged_player="$root/usr/local/bin/virtual-decklink"
 if [[ $can_sign == true ]]; then
-    echo "Sign framework."
+    echo "Sign framework and player."
     codesign --force --options runtime --timestamp --keychain "$keychain" \
         --sign "$APPLE_SIGNING_IDENTITY" "$staged_framework"
+    codesign --force --options runtime --timestamp --keychain "$keychain" \
+        --identifier org.virtual-decklink.player --sign "$APPLE_SIGNING_IDENTITY" "$staged_player"
+else
+    codesign --force --identifier org.virtual-decklink.player --sign - "$staged_player"
 fi
 codesign --verify --strict "$staged_framework"
+codesign --verify --strict "$staged_player"
+
+# The installer advertises the framework architectures; the player must run on each.
+arch=$(lipo -archs "$framework/DeckLinkAPI")
+lipo "$staged_player" -verify_arch $arch
 
 # Installing must replace the framework in place instead of updating a relocated copy.
 component_plist="$work_dir/component.plist"
@@ -120,7 +136,6 @@ pkgbuild --root "$root" --component-plist "$component_plist" \
     --install-location / --scripts packaging/macos/scripts \
     "$work_dir/component.pkg" >/dev/null
 
-arch=$(lipo -archs "$framework/DeckLinkAPI")
 sed -e "s/@VERSION@/$version/g" -e "s/@ARCH@/${arch// /,}/" \
     packaging/macos/distribution.xml.in > "$work_dir/distribution.xml"
 unsigned="$work_dir/unsigned.pkg"

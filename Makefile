@@ -31,6 +31,22 @@ HEADERS := bridge/common.hpp bridge/media.hpp bridge/sink.hpp ipc/ipc.hpp
 .PHONY: all test
 all: $(LIB)
 
+# SDL is linked statically; platform system libraries remain dynamic.
+PLAYER_CMAKE_FLAGS ?=
+PLAYER_JOBS ?= 2
+.PHONY: player
+player:
+	cmake -S player -B build/player -DCMAKE_BUILD_TYPE=Release $(PLAYER_CMAKE_FLAGS)
+	cmake --build build/player --parallel "$(PLAYER_JOBS)"
+
+build/player-producer: tests/player_producer.cpp bridge/media.cpp bridge/media.hpp ipc/ipc.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -std=c++17 -pthread "$<" bridge/media.cpp -o "$@"
+
+.PHONY: test-player
+test-player: player build/player-producer
+	python3 tests/player_test.py build/virtual-decklink build/player-producer
+
 $(LIB): $(BRIDGE) $(HEADERS) Makefile
 	@mkdir -p build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -pthread $(BRIDGE) $(SHARED) $(EXPORTS) -o "$@"
@@ -42,8 +58,13 @@ build/media-test: tests/media_test.cpp bridge/media.cpp bridge/media.hpp ipc/ipc
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -std=c++17 -Ibridge "$<" bridge/media.cpp -o "$@"
 
-test: build/media-test build/smoke
+build/ipc-failure-test: tests/ipc_failure_test.cpp ipc/ipc.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -std=c++17 "$<" -o "$@"
+
+test: build/media-test build/smoke build/ipc-failure-test
 	./build/media-test
+	./build/ipc-failure-test
 	./build/smoke
 
 # FFmpeg includes this source file directly. Staging a stub leaves the SDK
@@ -53,6 +74,14 @@ ffmpeg-sdk: $(LIB)
 	@mkdir -p build/ffmpeg-sdk
 	cp -R "$(SDK_ROOT)/$(SDK_PLATFORM)/include/." build/ffmpeg-sdk/
 	@printf '%s\n' '// DeckLink factories are supplied by libDeckLinkAPI.' > build/ffmpeg-sdk/DeckLinkAPIDispatch.cpp
+
+ifeq ($(SDK_PLATFORM),Linux)
+.PHONY: deb rpm
+deb: $(LIB) player
+	python3 scripts/package-linux.py deb
+rpm: $(LIB) player
+	python3 scripts/package-linux.py rpm
+endif
 
 ifeq ($(SDK_PLATFORM),Mac)
 	@printf '%s\n' '' '#ifndef IID_IUnknown' '#define IID_IUnknown CFUUIDGetUUIDBytes(IUnknownUUID)' '#endif' >> build/ffmpeg-sdk/DeckLinkAPI.h
@@ -85,8 +114,12 @@ test-framework: framework build/framework-smoke
 
 # Signing and notarization are optional and controlled by the APPLE_* variables
 # described in scripts/package-macos.sh. Without them the package is unsigned.
-pkg: framework
+pkg: framework player
 	VERSION="$(VERSION)" ./scripts/package-macos.sh
+
+.PHONY: test-pkg
+test-pkg: pkg
+	python3 tests/package_test.py "build/virtual-decklink-$(VERSION).pkg"
 
 uninstall-pkg:
 	sudo /usr/local/share/virtual-decklink/uninstall.sh

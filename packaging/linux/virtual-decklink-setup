@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+# shellcheck source=packaging/linux/lifecycle.sh
+source /usr/lib/virtual-decklink/lifecycle.sh
+vdl_linux_paths /
+if [[ ${1:-status} == status ]]; then
+    selected=$(vdl_selected_provider)
+    consistent=true
+    if vdl_config_owned; then
+        if [[ $selected == "$vdl_library" ]]; then echo 'Virtual DeckLink: globally enabled';
+        else echo 'Virtual DeckLink: activation configured, but loader cache differs'; consistent=false; fi
+    elif [[ $selected == "$vdl_library" ]]; then
+        echo 'Virtual DeckLink: disabled in configuration, but loader cache is stale'
+        consistent=false
+    else echo 'Virtual DeckLink: disabled'
+    fi
+    if vdl_is_disabled; then echo 'User preference: keep disabled across upgrades'; fi
+    /sbin/ldconfig -p | grep libDeckLinkAPI || true
+    [[ $consistent == true ]] || exit 1
+    exit 0
+fi
+[[ $EUID == 0 ]] || { echo 'Run enable/disable as root.' >&2; exit 1; }
+case ${1:-} in
+    enable) vdl_linux_enable ;;
+    disable) vdl_linux_disable ;;
+    *) echo 'Usage: virtual-decklink-setup [status|enable|disable]' >&2; exit 2 ;;
+esac

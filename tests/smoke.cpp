@@ -111,7 +111,7 @@ private:
 // A current-API host: frames and callbacks implemented against the 16.x interfaces.
 class CurrentFrame final : public IDeckLinkVideoFrame, public IDeckLinkVideoBuffer {
 public:
-    CurrentFrame() : data_(row_bytes * height, 0x33) {}
+    explicit CurrentFrame(size_t bytes = row_bytes * height) : data_(bytes, 0x33) {}
     HRESULT QueryInterface(REFIID iid, void** out) override
     {
         if (!out) return E_POINTER;
@@ -349,6 +349,34 @@ int main()
     require(played[0] == 1234 && played[2 * samples_per_frame] == 0 && played[4 * samples_per_frame] == 1234,
             "incorrect published audio or gap fill");
     require(output->SetScheduledFrameCompletionCallback(nullptr) == S_OK &&
+            output->DisableAudioOutput() == S_OK, "could not reset output for restart regression");
+    for (const auto stream : {bmdAudioOutputStreamTimestamped, bmdAudioOutputStreamContinuousDontResample}) {
+        require(output->EnableVideoOutput(bmdModeHD1080p25, bmdVideoOutputFlagDefault) == S_OK &&
+                output->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType16bitInteger, 2, stream) == S_OK,
+                "could not enable restart output");
+        Viewer restart_viewer;
+        for (int round = 0; round < 2; ++round) {
+            pcm.fill(round ? 4321 : 1234);
+            for (int slot = 0; slot < 3; ++slot) {
+                require(output->ScheduleVideoFrame(frame.get(), slot, 1, fps) == S_OK &&
+                        output->ScheduleAudioSamples(pcm.data(), samples_per_frame, slot * samples_per_frame,
+                                                     sample_rate, nullptr) == S_OK, "could not schedule restart output");
+            }
+            require(output->StartScheduledPlayback(0, fps, 1.0) == S_OK &&
+                    output->StopScheduledPlayback(2, nullptr, fps) == S_OK,
+                    "could not restart playback with video output still enabled");
+            require(restart_viewer.frames() == uint64_t(round + 1) * 3 &&
+                    restart_viewer.samples() == uint64_t(round + 1) * 3 * samples_per_frame,
+                    "restart must append both video and audio to the IPC timeline");
+        }
+        const auto restarted_audio = restart_viewer.audio();
+        require(restarted_audio.front() == 1234 && restarted_audio[6 * samples_per_frame] == 4321,
+                "second playback must contain fresh audio");
+        require(output->DisableVideoOutput() == S_OK && output->DisableAudioOutput() == S_OK,
+                "could not disable restart output");
+    }
+    pcm.fill(1234);
+    require(output->SetScheduledFrameCompletionCallback(nullptr) == S_OK &&
             output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputVANC) == S_OK,
             "could not enable 1080p24 playout");
     Viewer v210_viewer;
@@ -499,6 +527,12 @@ int main()
     require(current_output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK &&
             current_output->SetScheduledFrameCompletionCallback(current_playout.get()) == S_OK,
             "could not enable current playout");
+    OwnedCom<CurrentFrame> short_frame(new CurrentFrame(64));
+    require(current_output->DisplayVideoFrameSync(short_frame.get()) == E_FAIL &&
+            current_output->DisableVideoOutput() == E_FAIL &&
+            current_output->EnableVideoOutput(bmdModeHD1080p24, bmdVideoOutputFlagDefault) == S_OK,
+            "undersized host buffer must be rejected");
+
     Viewer current_viewer;
     require(current_output->ScheduleVideoFrame(created_frame.get(), 0, 1, 24) == S_OK &&
             current_output->ScheduleVideoFrame(host_frame.get(), 1, 1, 24) == S_OK &&

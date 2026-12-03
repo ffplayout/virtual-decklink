@@ -1,0 +1,9 @@
+Template: virtual-decklink/replace-provider
+Type: boolean
+Default: false
+Description: Activate Virtual DeckLink instead of the existing provider?
+ An existing DeckLink library is installed. Virtual DeckLink will take
+ precedence globally for applications using the loader search path.
+ Real DeckLink devices will be unavailable through that API while active.
+ The original files stay untouched and a recovery backup is created.
+ Removing Virtual DeckLink restores the original loader selection.

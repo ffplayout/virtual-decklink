@@ -9,6 +9,8 @@ permissions:
   contents: read
 
 jobs:
+  linux-packages:
+    uses: ./.github/workflows/linux-packages.yml
   test:
     strategy:
       fail-fast: false
@@ -18,9 +20,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make test
+      - name: Install Linux player build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libegl-dev libasound2-dev libpulse-dev
+      - name: Build and test static SDL player
+        run: make test-player
       - name: Test framework
         if: runner.os == 'macOS'
         run: make test-framework
       - name: Build unsigned installer
         if: runner.os == 'macOS'
-        run: make pkg
+        run: make test-pkg

@@ -1,0 +1,60 @@
+name: Linux packages
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.format }} / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [deb, rpm]
+        include:
+          - format: deb
+            build_image: ubuntu:22.04
+            test_images: ubuntu:22.04 debian:12 ubuntu:24.04 debian:13
+          - format: rpm
+            build_image: rockylinux:9
+            test_images: rockylinux:9 rockylinux:10 fedora:45
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build native package on the oldest supported baseline
+        env:
+          BUILD_IMAGE: ${{ matrix.build_image }}
+          PACKAGE_FORMAT: ${{ matrix.format }}
+        run: |
+          mkdir -p build/packages
+          docker run --rm --shm-size=128m \
+            -v "$PWD:/src:ro" -v "$PWD/build/packages:/out" \
+            "$BUILD_IMAGE" bash /src/scripts/linux-package-build.sh "$PACKAGE_FORMAT"
+      - name: Test installation and removal on target distributions
+        env:
+          TEST_IMAGES: ${{ matrix.test_images }}
+          PACKAGE_FORMAT: ${{ matrix.format }}
+        run: |
+          for image in $TEST_IMAGES; do
+            docker run --rm --shm-size=128m \
+              -v "$PWD:/src:ro" -v "$PWD/build/packages:/packages:ro" \
+              "$image" bash -c '
+                set -e
+                if command -v apt-get >/dev/null; then
+                  apt-get update
+                  apt-get install -y --no-install-recommends python3 ca-certificates
+                else
+                  dnf install -y python3
+                fi
+                python3 /src/tests/linux_package_test.py /packages/*."$1" /packages/player-producer /packages/upgrade/*."$1"
+              ' -- "$PACKAGE_FORMAT"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: virtual-decklink-${{ matrix.format }}-${{ matrix.arch }}
+          path: build/packages/*.${{ matrix.format }}
+          if-no-files-found: error

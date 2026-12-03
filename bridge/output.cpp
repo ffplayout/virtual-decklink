@@ -130,10 +130,17 @@ private:
         void* buffer_ptr = nullptr;
         if (frame_->QueryInterface(IID_IDeckLinkVideoBuffer, &buffer_ptr) != S_OK || !buffer_ptr) return false;
         OwnedCom<IDeckLinkVideoBuffer> buffer(static_cast<IDeckLinkVideoBuffer*>(buffer_ptr));
+        uint64_t available = 0;
+        if (buffer->GetSize(&available) != S_OK || available < size()) return false;
         void* bytes = nullptr;
         if (buffer->StartAccess(bmdBufferAccessRead) != S_OK) return false;
-        if (buffer->GetBytes(&bytes) == S_OK && bytes)
-            data_.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size());
+        try {
+            if (buffer->GetBytes(&bytes) == S_OK && bytes)
+                data_.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size());
+        } catch (const std::bad_alloc&) {
+            buffer->EndAccess(bmdBufferAccessRead);
+            return false;
+        }
         buffer->EndAccess(bmdBufferAccessRead);
         return !data_.empty();
     }
@@ -341,6 +348,7 @@ public:
         next_recorded_frame_ = 0;
         next_recorded_sample_ = 0;
         sink_shift_ = 0;
+        playback_base_ns_ = 0;
         return failed_ ? E_FAIL : S_OK;
     }
 
@@ -575,6 +583,15 @@ public:
         if (time < 0 || scale <= 0 || speed != 1.0) return E_INVALIDARG;
         std::lock_guard lock(mutex_);
         if (!sink_ || running_ || stopping_ || failed_) return E_FAIL;
+        {
+            std::lock_guard sink_lock(sink_mutex_);
+            // Each scheduled playback has a fresh stream clock, while the IPC
+            // timeline continues for as long as video output remains enabled.
+            const auto video_end = static_cast<__int128>(next_recorded_frame_) * ns_per_second / rate_;
+            const auto audio_end = static_cast<__int128>(next_recorded_sample_) * ns_per_second / sample_rate;
+            playback_base_ns_ = bounded_time(std::max(video_end, audio_end));
+            sink_shift_ = 0;
+        }
         origin_ = rescale(time, scale, ns_per_second);
         if (trace_) {
             std::fprintf(stderr, "Virtual DeckLink playback start: origin=%lld ns, queued video=%u, audio=%u\n",
@@ -731,7 +748,7 @@ private:
                 std::lock_guard sink_lock(sink_mutex_);
                 const auto video_end = static_cast<__int128>(next_recorded_frame_) * ns_per_second / rate_;
                 const auto audio_end = static_cast<__int128>(next_recorded_sample_) * ns_per_second / sample_rate;
-                const auto file_end = std::max(video_end, audio_end);
+                const auto file_end = std::max(video_end, audio_end) - playback_base_ns_;
                 sink_shift_ = std::max(sink_shift_,
                     static_cast<int64_t>(std::max<__int128>(0, mapped - origin_ - file_end)));
             }
@@ -747,7 +764,7 @@ private:
     bool write_frame(Frame* frame, int64_t relative = -1)
     {
         std::lock_guard lock(sink_mutex_);
-        const auto position = std::max<int64_t>(0, relative - sink_shift_);
+        const auto position = std::max<__int128>(0, static_cast<__int128>(relative) - sink_shift_) + playback_base_ns_;
         const auto slot = static_cast<uint64_t>(
             (static_cast<__int128>(position) * rate_ + ns_per_second / 2) / ns_per_second);
         const auto next = std::max(slot, next_recorded_frame_);
@@ -919,7 +936,8 @@ private:
         }
         const auto skip = start < 0 ? std::min<size_t>(static_cast<size_t>(-start), count) : 0;
         if (skip == count) return true;
-        const auto first = static_cast<uint64_t>(std::max<int64_t>(start, 0));
+        const auto first = static_cast<uint64_t>(audio_sample_at(playback_base_ns_)) +
+                           static_cast<uint64_t>(std::max<int64_t>(start, 0));
         emu_sink_audio(sink_, first, item.audio.data() + skip * sample_bytes, count - skip);
         next_recorded_sample_ = std::max(next_recorded_sample_, first + count - skip);
         return true;
@@ -944,6 +962,7 @@ private:
     int64_t cutoff_ = -1;
     int64_t audio_cutoff_ = -1;
     int64_t sink_shift_ = 0;
+    int64_t playback_base_ns_ = 0;
     uint64_t next_recorded_frame_ = 0;
     uint64_t next_recorded_sample_ = 0;
     uint32_t video_count_ = 0;

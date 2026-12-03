@@ -21,6 +21,10 @@
 #include <memory>
 #include <string>
 
+#include <cerrno>
+#include <functional>
+#include <new>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <csignal>
@@ -55,7 +59,9 @@ struct alignas(64) Header {
     alignas(64) std::atomic<uint32_t> frame_rate;
     alignas(64) std::atomic<uint64_t> video_published; // newest frame number + 1, 0 if none
     alignas(64) std::atomic<uint64_t> audio_written;   // total samples per channel written
+    std::atomic<uint64_t> audio_seq; // odd during ring/counter updates; uses existing cache-line padding
     alignas(64) std::atomic<int64_t> consumer_heartbeat_ns;
+    alignas(64) std::atomic<uint64_t> audio_valid_from;
     alignas(64) std::atomic<uint32_t> closed; // 1 once the producer has shut down; reopen to follow a restart
 };
 
@@ -68,6 +74,8 @@ struct alignas(64) VideoSlot {
 static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<int64_t>::is_always_lock_free &&
               std::atomic<uint32_t>::is_always_lock_free);
 static_assert(sizeof(VideoSlot) == 64);
+static_assert(sizeof(Header) == 512 && offsetof(Header, consumer_heartbeat_ns) == 320,
+              "IPC v1 header layout must remain stable");
 
 constexpr uint64_t video_slot_stride = sizeof(VideoSlot) + video_frame_bytes;
 constexpr uint64_t video_offset = (sizeof(Header) + 63) / 64 * 64;
@@ -133,18 +141,30 @@ public:
     static std::unique_ptr<Writer> create(const std::string& name)
     {
         if (name.empty()) return nullptr;
-        const auto owner = producer_of(name);
-        if (owner != 0 && owner != static_cast<uint32_t>(getpid()) && kill(static_cast<pid_t>(owner), 0) == 0)
+        // A separate lock survives replacement of the shared-memory object.
+        // Keep the lock file in place so competing opens always lock the same inode.
+        const auto lock_name = "/tmp/virtual-decklink-" + std::to_string(getuid()) + "-" +
+                               std::to_string(std::hash<std::string>{}(name)) + ".lock";
+        const int lock = open(lock_name.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (lock < 0) return nullptr;
+        if (flock(lock, LOCK_EX | LOCK_NB) != 0) {
+            close(lock);
             return nullptr;
+        }
+        std::unique_ptr<Writer> writer(new Writer(name, lock));
         shm_unlink(name.c_str());
         const int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd < 0) return nullptr;
-        std::unique_ptr<Writer> writer(new Writer(name));
+        writer->owns_name_ = true;
         if (ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
             close(fd);
             return nullptr;
         }
         if (!writer->map(fd, total_size)) return nullptr;
+        // Start the lifetimes of the atomics explicitly in the mapped storage.
+        new (writer->header()) Header{};
+        for (uint64_t frame = 0; frame < video_slots; ++frame)
+            new (writer->slot(frame)) VideoSlot{};
         auto* h = writer->header();
         h->version = protocol_version;
         h->header_size = sizeof(Header);
@@ -167,15 +187,16 @@ public:
 
     ~Writer()
     {
-        header()->closed.store(1, std::memory_order_release);
-        // Another producer may have replaced the object since; leave that one alone.
-        if (!replaced()) shm_unlink(name_.c_str());
+        if (base_) header()->closed.store(1, std::memory_order_release);
+        if (owns_name_) shm_unlink(name_.c_str());
+        close(lock_);
     }
 
     bool viewer_attached() const
     {
         const auto beat = header()->consumer_heartbeat_ns.load(std::memory_order_relaxed);
-        return beat != 0 && now_ns() - beat < heartbeat_timeout_ns;
+        const auto age = now_ns() - beat;
+        return beat != 0 && age >= 0 && age < heartbeat_timeout_ns;
     }
 
     void set_frame_rate(uint32_t rate) { header()->frame_rate.store(rate, std::memory_order_relaxed); }
@@ -204,6 +225,9 @@ public:
     {
         auto* h = header();
         const auto end = first + count;
+        const auto seq = h->audio_seq.load(std::memory_order_relaxed);
+        h->audio_seq.store(seq + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         if (viewer_attached()) {
             const auto written = h->audio_written.load(std::memory_order_relaxed);
             if (first > written) {
@@ -213,42 +237,18 @@ public:
             for (uint64_t i = count > audio_capacity ? count - audio_capacity : 0; i < count; ++i)
                 std::memcpy(audio_at(first + i), pcm + i * audio_frame_bytes, audio_frame_bytes);
         }
+        else {
+            // Counters still advance while detached, but those samples do not exist.
+            h->audio_valid_from.store(end, std::memory_order_release);
+        }
         h->audio_written.store(end, std::memory_order_release);
+        h->audio_seq.store(seq + 2, std::memory_order_release);
     }
 
 private:
-    // Pid of the producer that owns the named object, or 0 if there is none.
-    static uint32_t producer_of(const std::string& name)
-    {
-        const int fd = shm_open(name.c_str(), O_RDONLY, 0);
-        if (fd < 0) return 0;
-        struct stat info {};
-        uint32_t pid = 0;
-        if (fstat(fd, &info) == 0 && static_cast<uint64_t>(info.st_size) >= total_size) {
-            void* base = mmap(nullptr, sizeof(Header), PROT_READ, MAP_SHARED, fd, 0);
-            if (base != MAP_FAILED) {
-                const auto* h = static_cast<const Header*>(base);
-                if (h->magic.load(std::memory_order_acquire) == protocol_magic) pid = h->producer_pid;
-                munmap(base, sizeof(Header));
-            }
-        }
-        close(fd);
-        return pid;
-    }
-    // True if the name now refers to a different object than the one mapped here.
-    bool replaced() const
-    {
-        const int fd = shm_open(name_.c_str(), O_RDONLY, 0);
-        if (fd < 0) return true;
-        void* base = mmap(nullptr, sizeof(Header), PROT_READ, MAP_SHARED, fd, 0);
-        close(fd);
-        if (base == MAP_FAILED) return true;
-        const auto* h = static_cast<const Header*>(base);
-        const bool other = h->created_ns != header()->created_ns;
-        munmap(base, sizeof(Header));
-        return other;
-    }
-    explicit Writer(std::string name) : name_(std::move(name)) {}
+    Writer(std::string name, int lock) : lock_(lock), name_(std::move(name)) {}
+    int lock_;
+    bool owns_name_ = false;
     uint8_t* audio_at(uint64_t sample) const { return audio() + sample % audio_capacity * audio_frame_bytes; }
     std::string name_;
 };
@@ -302,15 +302,18 @@ public:
     // Copies up to max_samples from *position and advances it; skips ahead after an overrun.
     size_t read_audio(uint64_t* position, int16_t* dst, size_t max_samples)
     {
+        const auto seq = header()->audio_seq.load(std::memory_order_acquire);
+        if (seq & 1) return 0;
         const auto written = audio_written();
-        if (written > *position + audio_capacity) *position = written - audio_capacity / 2;
-        const auto count = std::min<uint64_t>(written - std::min(written, *position), max_samples);
+        auto cursor = std::max(*position, header()->audio_valid_from.load(std::memory_order_acquire));
+        if (written > cursor && written - cursor > audio_capacity) cursor = written - audio_capacity / 2;
+        const auto count = std::min<uint64_t>(written - std::min(written, cursor), max_samples);
         for (uint64_t i = 0; i < count; ++i)
-            std::memcpy(dst + i * audio_channels, audio() + (*position + i) % audio_capacity * audio_frame_bytes,
+            std::memcpy(dst + i * audio_channels, audio() + (cursor + i) % audio_capacity * audio_frame_bytes,
                         audio_frame_bytes);
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (audio_written() > *position + audio_capacity) return 0;
-        *position += count;
+        if (header()->audio_seq.load(std::memory_order_relaxed) != seq) return 0;
+        *position = cursor + count;
         return count;
     }
 

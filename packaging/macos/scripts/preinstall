@@ -1,11 +1,9 @@
 #!/bin/bash
 # Runs as root before the payload is installed. $3 is the target volume.
 set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+source "$(dirname "$0")/lifecycle.sh"
 
 target=${3:-/}
 target=${target%/}
-frameworks="$target/Library/Frameworks"
-framework="$frameworks/DeckLinkAPI.framework"
-
-# An existing DeckLink framework, including Blackmagic's, is replaced.
-rm -rf "$framework"
+vdl_prepare_install "$target"

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <thread>
 
 namespace {
 
@@ -79,6 +80,18 @@ void test_ipc()
     require(samples[0] == 0 && samples[19] == 0 && samples[20] == 0 && samples[21] == 1 && samples[219] == 199,
             "audio gap must be silent and payload intact");
 
+    std::vector<int16_t> ring(vdl::ipc::audio_capacity * 2, 1234);
+    writer->publish_audio(110, reinterpret_cast<const uint8_t*>(ring.data()), vdl::ipc::audio_capacity);
+    position = reader->audio_written();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+    writer->publish_audio(position, reinterpret_cast<const uint8_t*>(ring.data()), vdl::ipc::audio_capacity);
+    reader->heartbeat();
+    require(reader->read_audio(&position, samples.data(), 1) == 0,
+            "reattached viewer must skip audio that was never copied");
+    writer->publish_audio(position, reinterpret_cast<const uint8_t*>(pcm.data()), 100);
+    require(reader->read_audio(&position, samples.data(), 100) == 100 && samples[1] == 1,
+            "reattached viewer must receive fresh audio");
+
     require(!reader->producer_closed(), "a running producer must not be reported as closed");
     const auto child = fork();
     if (child == 0) _exit(vdl::ipc::Writer::create(name) == nullptr ? 0 : 1);
@@ -91,11 +104,57 @@ void test_ipc()
     require(vdl::ipc::Reader::open(name) == nullptr, "shared memory must be removed on close");
 
     auto first = vdl::ipc::Writer::create(name);
-    auto second = vdl::ipc::Writer::create(name);
+    require(first != nullptr, "first writer must acquire the name");
+    require(vdl::ipc::Writer::create(name) == nullptr,
+            "a second writer in the same process must not replace a live output");
     first.reset();
-    require(vdl::ipc::Reader::open(name) != nullptr, "closing a replaced writer must keep the new object");
+    auto second = vdl::ipc::Writer::create(name);
+    require(second != nullptr, "name must be reusable after close");
     second.reset();
     require(vdl::ipc::Reader::open(name) == nullptr, "shared memory must be removed on close");
+
+}
+
+void test_concurrent_audio()
+{
+    using namespace vdl::ipc;
+    const auto name = "/vdl-audio-race-" + std::to_string(getpid());
+    auto writer = Writer::create(name);
+    auto reader = Reader::open(name);
+    require(writer && reader, "could not open concurrent audio test");
+    reader->heartbeat();
+    std::vector<int16_t> pcm(audio_capacity * 2);
+    for (uint64_t i = 0; i < audio_capacity; ++i) pcm[2 * i] = pcm[2 * i + 1] = i % 30000;
+    writer->publish_audio(0, reinterpret_cast<const uint8_t*>(pcm.data()), audio_capacity);
+    const auto child = fork();
+    require(child >= 0, "could not fork audio producer");
+    if (child == 0) {
+        for (uint64_t batch = 1; batch < 200; ++batch) {
+            const auto first = batch * audio_capacity;
+            for (uint64_t i = 0; i < audio_capacity; ++i)
+                pcm[2 * i] = pcm[2 * i + 1] = (first + i) % 30000;
+            writer->publish_audio(first, reinterpret_cast<const uint8_t*>(pcm.data()), audio_capacity);
+        }
+        _exit(0);
+    }
+    uint64_t position = 0, delivered = 0;
+    std::vector<int16_t> samples(4096 * 2);
+    bool corrupt = false, exited = false;
+    int status = -1;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!exited || position < reader->audio_written()) && std::chrono::steady_clock::now() < deadline) {
+        reader->heartbeat();
+        const auto count = reader->read_audio(&position, samples.data(), samples.size() / 2);
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto expected = static_cast<int16_t>((position - count + i) % 30000);
+            corrupt |= samples[2 * i] != expected || samples[2 * i + 1] != expected;
+        }
+        delivered += count;
+        if (!exited) exited = waitpid(child, &status, WNOHANG) == child;
+    }
+    if (!exited) { kill(child, SIGKILL); waitpid(child, &status, 0); }
+    require(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0, "concurrent audio producer timed out");
+    require(delivered > 0 && !corrupt, "audio reader must reject samples overwritten during a read");
 }
 
 } // namespace
@@ -104,5 +163,6 @@ int main()
 {
     test_clock();
     test_ipc();
+    test_concurrent_audio();
     std::puts("Media and IPC tests passed");
 }

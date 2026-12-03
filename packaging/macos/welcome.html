@@ -3,7 +3,13 @@
 <p>This installer places <b>DeckLinkAPI.framework</b> in
 <code>/Library/Frameworks</code>. It provides a virtual DeckLink device, so
 no Blackmagic hardware is needed.</p>
-<p>An existing DeckLink framework is replaced. Quit DaVinci Resolve before installing.</p>
+<p>The standalone SDL player is installed as <code>/usr/local/bin/virtual-decklink</code>.
+Run <code>virtual-decklink</code> in Terminal to view the device's output with audio.</p>
+<p>If Blackmagic's original framework is installed, you must explicitly confirm
+its replacement. A verified backup is created first and restored by the uninstaller.
+Real DeckLink devices are unavailable through the framework while the emulator is installed.
+Unknown frameworks are left untouched and installation stops.</p>
+<p>Quit all DeckLink applications before installing.</p>
 <p>To uninstall completely, run:<br><code>sudo /usr/local/share/virtual-decklink/uninstall.sh</code></p>
 </body>
 </html>

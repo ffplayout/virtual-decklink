@@ -2,6 +2,15 @@
 
 Virtual DeckLink contains the following third-party material.
 
+## SDL3 (standalone player)
+
+The optional player build downloads unmodified SDL 3.4.20 from
+<https://github.com/libsdl-org/SDL/releases/tag/release-3.4.20> and links it statically.
+SDL is Copyright (C) 1997–2026 Sam Lantinga and distributed under the zlib license.
+The build copies its full notice to `build/SDL3-LICENSE.txt` for distribution with
+the player. SDL sources, including their license and bundled dependency notices,
+remain in the CMake build directory.
+
 ## Blackmagic DeckLink SDK header files
 
 - **Location:** `third_party/decklink-sdk/Mac/include` and `third_party/decklink-sdk/Linux/include`

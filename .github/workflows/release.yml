@@ -19,6 +19,8 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
+  linux-packages:
+    uses: ./.github/workflows/linux-packages.yml
   macos:
     name: macOS installer
     runs-on: macos-latest
@@ -32,7 +34,7 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match VERSION file $version." >&2
             exit 1
           }
-      - run: make test test-framework
+      - run: make test test-framework test-player
 
       - name: Build, sign and notarize installer
         timeout-minutes: 300
@@ -49,6 +51,8 @@ jobs:
         run: |
           if [[ $REQUIRE_SIGNED == true ]]; then export REQUIRE_SIGNED=1; else unset REQUIRE_SIGNED; fi
           make pkg
+      - name: Verify installer payload and uninstall
+        run: python3 tests/package_test.py "build/virtual-decklink-$(cat VERSION).pkg"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -58,14 +62,15 @@ jobs:
 
   release:
     if: github.event_name == 'push'
-    needs: macos
+    needs: [macos, linux-packages]
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: virtual-decklink-pkg
+          pattern: virtual-decklink-*
+          merge-multiple: true
           path: dist
       - name: Create GitHub release
         env:
@@ -74,4 +79,5 @@ jobs:
         run: |
           flags=(--repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes)
           if [[ $RELEASE_TAG == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$RELEASE_TAG" "${flags[@]}" dist/*.pkg
+          (cd dist && sha256sum *.pkg *.deb *.rpm > SHA256SUMS)
+          gh release create "$RELEASE_TAG" "${flags[@]}" dist/*.pkg dist/*.deb dist/*.rpm dist/SHA256SUMS

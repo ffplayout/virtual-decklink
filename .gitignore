@@ -2,3 +2,4 @@
 /decklink-output/
 /Blackmagic DeckLink SDK/
 .DS_Store
+__pycache__/
