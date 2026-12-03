@@ -131,7 +131,34 @@ synchronization. Only one viewer should use each IPC name.
 
 Run the player in one terminal and a DeckLink-enabled FFmpeg in another. The
 emulator loaded by FFmpeg must use the current IPC layout from this repository.
-For example, to send a clip with audio on this Mac:
+Start the installed player first:
+
+```sh
+virtual-decklink
+```
+
+For a local build, use `./build/virtual-decklink` instead. Check that FFmpeg sees
+the emulator (`virtual-decklink` must appear in the output):
+
+```sh
+/usr/local/bin/ffmpeg -hide_banner -sinks decklink
+```
+
+Send ten seconds of an FFmpeg-generated 1080p25 test picture and a 1 kHz test tone:
+
+```sh
+/usr/local/bin/ffmpeg \
+  -re -f lavfi -i "testsrc2=size=1920x1080:rate=25" \
+  -re -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 10 -map 0:v:0 -map 1:a:0 \
+  -c:v wrapped_avframe -pix_fmt uyvy422 \
+  -c:a pcm_s16le -ar 48000 -ac 2 \
+  -f decklink -preroll 0.1 virtual-decklink
+```
+
+The player receives this output over IPC; it does not generate a test picture
+itself. On Linux or with a custom FFmpeg build, replace `/usr/local/bin/ffmpeg`
+with the path to your DeckLink-enabled executable. To send a clip with audio:
 
 ```sh
 /usr/local/bin/ffmpeg -re -i clip.mp4 \
