@@ -62,10 +62,14 @@ build/ipc-failure-test: tests/ipc_failure_test.cpp ipc/ipc.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -std=c++17 "$<" -o "$@"
 
-test: build/media-test build/smoke build/ipc-failure-test
+build/rates-test: tests/rates.cpp bridge/media.cpp $(HEADERS) $(LIB)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -pthread -Ibridge "$<" bridge/media.cpp -Lbuild -lDeckLinkAPI $(SMOKE_LINK) -o "$@"
+
+test: build/media-test build/smoke build/ipc-failure-test build/rates-test
 	./build/media-test
 	./build/ipc-failure-test
 	./build/smoke
+	./build/rates-test
 
 # FFmpeg includes this source file directly. Staging a stub leaves the SDK
 # intact and makes the linker resolve the factory functions from the emulator.

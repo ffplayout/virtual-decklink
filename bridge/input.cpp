@@ -16,8 +16,8 @@ class InputFrame final : public IDeckLinkVideoInputFrame_v14_2_1,
                          public IDeckLinkVideoInputFrame,
                          public IDeckLinkVideoBuffer {
 public:
-    InputFrame(int64_t index, int64_t hardware_ns)
-        : index_(index), hardware_ns_(hardware_ns), data_(new uint8_t[size_t{row_bytes} * height])
+    InputFrame(int64_t index, int64_t hardware_ns, FrameRate rate)
+        : rate_(rate), index_(index), hardware_ns_(hardware_ns), data_(new uint8_t[size_t{row_bytes} * height])
     {
         emu_test_video(data_.get());
     }
@@ -70,8 +70,8 @@ public:
     {
         if (!time || !duration) return E_POINTER;
         if (scale <= 0) return E_INVALIDARG;
-        *time = rescale(index_, fps, scale);
-        *duration = rescale(index_ + 1, fps, scale) - *time;
+        *time = rate_.time(index_, scale);
+        *duration = rate_.time(index_ + 1, scale) - *time;
         return S_OK;
     }
     HRESULT GetHardwareReferenceTimestamp(BMDTimeScale scale, BMDTimeValue* time,
@@ -80,7 +80,7 @@ public:
         if (!time || !duration) return E_POINTER;
         if (scale <= 0) return E_INVALIDARG;
         *time = rescale(hardware_ns_, ns_per_second, scale);
-        *duration = scale / fps;
+        *duration = rate_.time(index_ + 1, scale) - rate_.time(index_, scale);
         return S_OK;
     }
 
@@ -88,6 +88,7 @@ private:
     ~InputFrame() = default;
 
     std::atomic<ULONG> refs_{1};
+    FrameRate rate_;
     int64_t index_;
     int64_t hardware_ns_;
     std::unique_ptr<uint8_t[]> data_; // fully overwritten by emu_test_video
@@ -95,12 +96,17 @@ private:
 
 class AudioPacket final : public Com<IDeckLinkAudioInputPacket> {
 public:
-    explicit AudioPacket(int64_t index) : index_(index) { emu_test_audio(data_.data()); }
+    AudioPacket(int64_t index, FrameRate rate)
+        : first_(rate.time(index, sample_rate)),
+          data_((rate.time(index + 1, sample_rate) - first_) * 2)
+    {
+        emu_test_audio(data_.data(), data_.size() / 2, first_);
+    }
     HRESULT QueryInterface(REFIID iid, void** out) override
     {
         return query(iid, out, IID_IDeckLinkAudioInputPacket);
     }
-    long GetSampleFrameCount() override { return samples_per_frame; }
+    long GetSampleFrameCount() override { return data_.size() / 2; }
     HRESULT GetBytes(void** out) override
     {
         if (!out) return E_POINTER;
@@ -111,13 +117,13 @@ public:
     {
         if (!time) return E_POINTER;
         if (scale <= 0) return E_INVALIDARG;
-        *time = rescale(index_, fps, scale);
+        *time = rescale(first_, sample_rate, scale);
         return S_OK;
     }
 
 private:
-    int64_t index_;
-    std::array<int16_t, samples_per_frame * 2> data_{};
+    int64_t first_;
+    std::vector<int16_t> data_;
 };
 
 class Input final : public DeviceInterface<IDeckLinkInput_v14_2_1, IDeckLinkInput_v10_11, IDeckLinkInput_v11_5_1,
@@ -140,7 +146,7 @@ public:
     }
     HRESULT GetDisplayMode(BMDDisplayMode mode, IDeckLinkDisplayMode** out) override
     {
-        return get_mode(mode == bmdModeHD1080p25 ? bmdModeHD1080p25 : bmdModeUnknown, out);
+        return get_mode(mode, out);
     }
     HRESULT GetDisplayModeIterator(IDeckLinkDisplayModeIterator** out) override
     {
@@ -151,9 +157,13 @@ public:
 
     HRESULT EnableVideoInput(BMDDisplayMode mode, BMDPixelFormat format, BMDVideoInputFlags flags) override
     {
-        if (mode != bmdModeHD1080p25 || format != bmdFormat8BitYUV || flags != bmdVideoInputFlagDefault)
+        if (!find_mode(mode) || format != bmdFormat8BitYUV || flags != bmdVideoInputFlagDefault)
             return E_INVALIDARG;
         std::lock_guard lock(mutex_);
+        if (worker_.joinable() || stopping_) return E_FAIL;
+        if (status_.input_mode != mode) next_index_ = 0;
+        rate_ = find_mode(mode)->rate;
+        status_.input_mode = mode;
         video_ = true;
         status_.input_enabled = true;
         return S_OK;
@@ -197,7 +207,7 @@ public:
         stop_ = false;
         try {
             // A paused stream resumes at its next frame; stream time is not reset.
-            worker_ = std::thread(&Input::run, this, emu_clock_ns() - next_index_ * frame_ns, next_index_);
+            worker_ = std::thread(&Input::run, this, emu_clock_ns() - rate_.deadline(next_index_), next_index_);
         } catch (const std::system_error&) {
             return E_FAIL;
         }
@@ -237,7 +247,8 @@ public:
     HRESULT GetHardwareReferenceClock(BMDTimeScale scale, BMDTimeValue* time,
                                       BMDTimeValue* phase, BMDTimeValue* ticks) override
     {
-        return clock_time(scale, time, phase, ticks);
+        std::lock_guard lock(mutex_);
+        return clock_time(scale, time, phase, ticks, rate_);
     }
 
 private:
@@ -273,7 +284,7 @@ private:
     {
         std::unique_lock lock(mutex_);
         while (!stop_) {
-            const auto deadline = epoch + index * frame_ns;
+            const auto deadline = epoch + rate_.deadline(index);
             const auto wait = deadline - emu_clock_ns();
             if (wait > 0) {
                 changed_.wait_for(lock, std::chrono::nanoseconds(wait));
@@ -281,7 +292,7 @@ private:
             }
 
             // If the consumer stalls, keep elapsed stream time aligned with the clock.
-            index = (emu_clock_ns() - epoch) / frame_ns;
+            index = rate_.frame_at(emu_clock_ns() - epoch);
             {
                 auto callback = callback_;
                 const auto video = video_;
@@ -289,8 +300,8 @@ private:
                 lock.unlock();
                 if (callback && (video || audio)) {
                     try {
-                        OwnedCom<InputFrame> frame(video ? new InputFrame(index, epoch + index * frame_ns) : nullptr);
-                        OwnedCom<AudioPacket> packet(audio ? new AudioPacket(index) : nullptr);
+                        OwnedCom<InputFrame> frame(video ? new InputFrame(index, epoch + rate_.deadline(index), rate_) : nullptr);
+                        OwnedCom<AudioPacket> packet(audio ? new AudioPacket(index, rate_) : nullptr);
                         (*callback)(frame.get(), packet.get());
                     } catch (const std::bad_alloc&) {
                         // Skip this frame; the next tick tries again.
@@ -313,6 +324,7 @@ private:
     bool stop_ = false;
     bool stopping_ = false;
     int64_t next_index_ = 0;
+    FrameRate rate_;
 };
 
 } // namespace

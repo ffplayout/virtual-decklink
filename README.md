@@ -4,13 +4,31 @@ A virtual full-duplex DeckLink device for macOS and Linux. It provides the DeckL
 by the FFmpeg DeckLink driver (`IDeckLinkInput_v14_2_1` and `IDeckLinkOutput_v14_2_1`)
 and by DaVinci Resolve. Input and output are available as the current SDK 16.x interfaces
 (`IDeckLinkInput`, `IDeckLinkOutput`, including frames read through `IDeckLinkVideoBuffer`)
-and as the v14.2.1, v11.5.1 (input), v11.4 (output) and v10.11 interfaces. It is plain C++17 and runs on its own. A viewer can attach to the
-output over shared memory (see [Output viewer protocol](#output-viewer-protocol)).
+and as the v14.2.1, v11.5.1 (input), v11.4 (output) and v10.11 interfaces. It is plain C++17 and runs on its own. A viewer can attach to
+the output over shared memory (see [Output viewer protocol](#output-viewer-protocol)).
 
 | Direction (from the application's view) | Signal |
 | --- | --- |
-| DeckLink input | Colour bars in 1080p25 UYVY with a running local clock (`HH:MM:SS:mmm`, white on black, lower third) and a 1 kHz stereo test tone |
-| DeckLink output | Accepts 1080p24/25 and audio, converts it to UYVY and stereo PCM (48 kHz, 16 bit) and publishes it to an attached viewer. Without a viewer the data is discarded. |
+| DeckLink input | Colour bars in the selected 1080p mode, UYVY, with a running local clock (`HH:MM:SS:mmm`, white on black, lower third) and a 1 kHz stereo test tone |
+| DeckLink output | Accepts the 1080p modes below and audio, converts it to UYVY and stereo PCM (48 kHz, 16 bit) and publishes it to an attached viewer. Without a viewer the data is discarded. |
+
+Both directions support these progressive 1920x1080 modes:
+
+| Frame rate | Exact rate | FFmpeg `-format_code` (input) |
+| --- | --- | --- |
+| 23.976 | 24000/1001 | `23ps` |
+| 24 | 24/1 | `24ps` |
+| 25 | 25/1 | `Hp25` |
+| 29.97 | 30000/1001 | `Hp29` |
+| 30 | 30/1 | `Hp30` |
+| 50 | 50/1 | `Hp50` |
+| 59.94 | 60000/1001 | `Hp59` |
+| 60 | 60/1 | `Hp60` |
+
+The host selects the mode through the DeckLink SDK. Video timestamps use the exact
+fraction. Capture audio uses a continuous 48 kHz sample clock: at 29.97 fps, packets
+contain 1601 or 1602 samples per channel, with continuous tone phase. These rates
+do not add drop-frame timecode numbering. Interlaced modes are not implemented.
 
 ## Application compatibility
 
@@ -91,6 +109,9 @@ newest video frames (UYVY 8 bit, 1920x1080) and a ring of stereo PCM16 audio at 
 The current layout is protocol version 1. Audio reads use a sequence counter to
 reject snapshots overwritten by a concurrent write. A reconnecting viewer skips audio that was
 not copied while its heartbeat had expired. The layout and a reference reader and writer are in [`ipc/ipc.hpp`](ipc/ipc.hpp).
+`frame_rate` is the numerator and `frame_rate_denominator` the denominator. The
+denominator uses previously reserved padding, so the v1 header size and offsets
+remain unchanged. A zero denominator from older producers is read as one.
 
 The emulator never waits for a viewer. It copies frames and audio only while a viewer
 calls `Reader::heartbeat()` at least every two seconds. Otherwise it just counts them.
@@ -155,6 +176,22 @@ Send ten seconds of an FFmpeg-generated 1080p25 test picture and a 1 kHz test to
   -c:a pcm_s16le -ar 48000 -ac 2 \
   -f decklink -preroll 0.1 virtual-decklink
 ```
+
+For 29.97 fps, use the exact `30000/1001` rate. FFmpeg selects the DeckLink
+output mode from the video stream's frame rate:
+
+```sh
+/usr/local/bin/ffmpeg \
+  -re -f lavfi -i "testsrc2=size=1920x1080:rate=30000/1001" \
+  -re -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 10 -map 0:v:0 -map 1:a:0 \
+  -c:v wrapped_avframe -pix_fmt uyvy422 \
+  -c:a pcm_s16le -ar 48000 -ac 2 \
+  -f decklink -preroll 0.1 virtual-decklink
+```
+
+For 59.94 fps, replace `30000/1001` with `60000/1001`. To capture the emulator's
+29.97 fps input test signal, select `-f decklink -format_code Hp29` before `-i`.
 
 The player receives this output over IPC; it does not generate a test picture
 itself. On Linux or with a custom FFmpeg build, replace `/usr/local/bin/ffmpeg`
@@ -398,7 +435,7 @@ fi
 Restart Resolve and look for **Virtual DeckLink** under **Preferences → System → Video
 and Audio I/O**. The emulator provides the v10.11 video interfaces that Resolve 21.1.2
 queries and the v14.2.1 interfaces that FFmpeg uses. For video output it supports
-1080p24 and 1080p25 with UYVY or v210.
+the progressive 1080p modes listed above with UYVY or v210.
 
 ## License
 

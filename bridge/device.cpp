@@ -21,7 +21,7 @@ public:
     explicit Mode(BMDDisplayMode mode) : mode_(mode) {}
     HRESULT GetName(DeckString* out) override
     {
-        return string_value(mode_ == bmdModeHD1080p24 ? "1080p24" : "1080p25", out);
+        return string_value(find_mode(mode_)->name, out);
     }
     BMDDisplayMode GetDisplayMode() override { return mode_; }
     long GetWidth() override { return width; }
@@ -29,8 +29,8 @@ public:
     HRESULT GetFrameRate(BMDTimeValue* duration, BMDTimeScale* scale) override
     {
         if (!duration || !scale) return E_POINTER;
-        *duration = 1;
-        *scale = mode_ == bmdModeHD1080p24 ? 24 : fps;
+        *duration = find_mode(mode_)->rate.denominator;
+        *scale = find_mode(mode_)->rate.numerator;
         return S_OK;
     }
     BMDFieldDominance GetFieldDominance() override { return bmdProgressiveFrame; }
@@ -42,7 +42,7 @@ private:
 
 class ModeIterator final : public Com<IDeckLinkDisplayModeIterator> {
 public:
-    explicit ModeIterator(bool output) : output_(output) {}
+    explicit ModeIterator(bool) {}
     HRESULT QueryInterface(REFIID iid, void** out) override
     {
         return query(iid, out, IID_IDeckLinkDisplayModeIterator);
@@ -51,14 +51,12 @@ public:
     {
         if (!out) return E_POINTER;
         const auto index = next_.fetch_add(1);
-        *out = index == 0 ? new Mode(bmdModeHD1080p25)
-                          : index == 1 && output_ ? new Mode(bmdModeHD1080p24) : nullptr;
+        *out = index < std::size(video_modes) ? new Mode(video_modes[index].mode) : nullptr;
         return *out ? S_OK : S_FALSE;
     }
 
 private:
     std::atomic<unsigned> next_{0};
-    const bool output_;
 };
 
 class Attributes final : public DeviceInterface<IDeckLinkProfileAttributes, IDeckLinkProfileAttributes_v15_3_1> {
@@ -170,9 +168,9 @@ public:
             *out = (video_.input_enabled ? static_cast<uint32_t>(bmdDeviceCaptureBusy) : 0u) |
                    (video_.output_mode != bmdModeUnknown ? static_cast<uint32_t>(bmdDevicePlaybackBusy) : 0u);
             break;
-        case bmdDeckLinkStatusDetectedVideoInputMode: *out = bmdModeHD1080p25; break;
+        case bmdDeckLinkStatusDetectedVideoInputMode: *out = video_.input_mode.load(); break;
         case bmdDeckLinkStatusCurrentVideoInputMode:
-            *out = video_.input_enabled ? bmdModeHD1080p25 : bmdModeUnknown;
+            *out = video_.input_enabled ? video_.input_mode.load() : static_cast<BMDDisplayMode>(bmdModeUnknown);
             break;
         case bmdDeckLinkStatusCurrentVideoOutputMode:
             *out = video_.output_mode.load();
@@ -365,7 +363,7 @@ public:
 HRESULT get_mode(BMDDisplayMode mode, IDeckLinkDisplayMode** out)
 {
     if (!out) return E_POINTER;
-    *out = mode == bmdModeHD1080p25 || mode == bmdModeHD1080p24 ? new Mode(mode) : nullptr;
+    *out = find_mode(mode) ? new Mode(mode) : nullptr;
     return *out ? S_OK : E_INVALIDARG;
 }
 
@@ -381,7 +379,7 @@ HRESULT supports_mode(BMDVideoConnection connection, BMDDisplayMode mode, BMDPix
 {
     if (!supported) return E_POINTER;
     *supported = (connection == bmdVideoConnectionUnspecified || connection == bmdVideoConnectionSDI)
-                 && (mode == bmdModeHD1080p25 || (output && mode == bmdModeHD1080p24))
+                 && find_mode(mode)
                  && (format == bmdFormat8BitYUV || format == bmdFormatUnspecified ||
                      (output && format == bmdFormat10BitYUV));
     if (actual) *actual = *supported ? mode : static_cast<BMDDisplayMode>(bmdModeUnknown);

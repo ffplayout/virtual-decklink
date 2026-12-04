@@ -56,6 +56,11 @@ void test_ipc()
     require(reader != nullptr, "viewer could not attach");
     writer->set_frame_rate(25);
     require(reader->frame_rate() == 25, "frame rate must reach the viewer");
+    require(reader->frame_rate_denominator() == 1, "integer rate denominator must be one");
+    writer->set_frame_rate(30000, 1001);
+    require(reader->frame_rate() == 30000 && reader->frame_rate_denominator() == 1001,
+            "fractional IPC rate must remain exact");
+    writer->set_frame_rate(25);
 
     std::vector<uint8_t> frame(vdl::ipc::video_frame_bytes, 0x5a), out(frame.size());
     uint64_t next = 0;
@@ -161,6 +166,19 @@ void test_concurrent_audio()
 
 int main()
 {
+    for (const FrameRate rate : {FrameRate{24, 1}, {25, 1}, {24000, 1001}, {30000, 1001}, {60000, 1001}}) {
+        int64_t total = 0;
+        for (int64_t frame = 0; frame < rate.numerator; ++frame) {
+            const auto count = rate.time(frame + 1, sample_rate) - rate.time(frame, sample_rate);
+            require(count >= rate.time(1, sample_rate) && count <= rate.time(1, sample_rate) + 1,
+                    "fractional audio blocks must use floor/ceil sample counts");
+            total += count;
+            require(rate.frame_at(rate.deadline(frame)) == frame, "deadline must map to exact frame index");
+        }
+        require(total == int64_t{sample_rate} * rate.denominator, "audio must not accumulate rounding drift");
+        require(rate.time(100000, std::numeric_limits<int64_t>::max()) == std::numeric_limits<int64_t>::max(),
+                "large SDK scales must saturate instead of overflowing");
+    }
     test_clock();
     test_ipc();
     test_concurrent_audio();

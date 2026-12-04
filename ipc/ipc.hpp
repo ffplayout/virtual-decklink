@@ -6,7 +6,7 @@
 //   [Header][video slots: video_slots x (VideoSlot header + frame)][audio ring]
 //
 // Video is UYVY 8-bit. Audio is interleaved stereo signed 16-bit PCM. A frame
-// number is the output slot, so frame / frame_rate is its position in seconds.
+// number is the output slot; seconds = frame * frame_rate_denominator / frame_rate.
 // The producer never blocks. It always advances the counters, but copies data
 // only while a viewer has refreshed Header::consumer_heartbeat_ns within the
 // last heartbeat_timeout_ns.
@@ -57,6 +57,7 @@ struct alignas(64) Header {
     uint32_t producer_pid;
     int64_t created_ns;
     alignas(64) std::atomic<uint32_t> frame_rate;
+    std::atomic<uint32_t> frame_rate_denominator; // v1 padding; zero from older producers means 1
     alignas(64) std::atomic<uint64_t> video_published; // newest frame number + 1, 0 if none
     alignas(64) std::atomic<uint64_t> audio_written;   // total samples per channel written
     std::atomic<uint64_t> audio_seq; // odd during ring/counter updates; uses existing cache-line padding
@@ -143,8 +144,11 @@ public:
         if (name.empty()) return nullptr;
         // A separate lock survives replacement of the shared-memory object.
         // Keep the lock file in place so competing opens always lock the same inode.
+        // FNV-1a: std::hash differs between standard libraries, which would defeat the lock.
+        uint64_t hash = 14695981039346656037ull;
+        for (const unsigned char c : name) hash = (hash ^ c) * 1099511628211ull;
         const auto lock_name = "/tmp/virtual-decklink-" + std::to_string(getuid()) + "-" +
-                               std::to_string(std::hash<std::string>{}(name)) + ".lock";
+                               std::to_string(hash) + ".lock";
         const int lock = open(lock_name.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (lock < 0) return nullptr;
         if (flock(lock, LOCK_EX | LOCK_NB) != 0) {
@@ -199,7 +203,11 @@ public:
         return beat != 0 && age >= 0 && age < heartbeat_timeout_ns;
     }
 
-    void set_frame_rate(uint32_t rate) { header()->frame_rate.store(rate, std::memory_order_relaxed); }
+    void set_frame_rate(uint32_t numerator, uint32_t denominator = 1)
+    {
+        header()->frame_rate_denominator.store(denominator, std::memory_order_relaxed);
+        header()->frame_rate.store(numerator, std::memory_order_relaxed);
+    }
 
     void publish_video(uint64_t frame, const uint8_t* data, size_t stride)
     {
@@ -274,6 +282,10 @@ public:
     }
 
     uint32_t frame_rate() const { return header()->frame_rate.load(std::memory_order_relaxed); }
+    uint32_t frame_rate_denominator() const
+    {
+        return std::max(1u, header()->frame_rate_denominator.load(std::memory_order_relaxed));
+    }
     uint64_t video_published() const { return header()->video_published.load(std::memory_order_acquire); }
     uint32_t producer_pid() const { return header()->producer_pid; }
     // True once the producer has shut down. Reopen the name to follow a restart.

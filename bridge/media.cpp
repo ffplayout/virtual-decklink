@@ -118,11 +118,11 @@ void emu_test_video(uint8_t* dst)
     emu_draw_clock(dst, emu_local_time_ms());
 }
 
-void emu_test_audio(int16_t* dst)
+void emu_test_audio(int16_t* dst, size_t count, uint64_t first)
 {
-    // 1 kHz at 48 kHz is a 48-sample period, which divides samples_per_frame exactly.
-    for (int sample = 0; sample < samples_per_frame; ++sample) {
-        const auto value = static_cast<int16_t>(std::lround(std::sin(sample % 48 * 2.0 * M_PI / 48.0) * 8192.0));
+    // Absolute sample phase keeps fractional video-frame audio blocks continuous.
+    for (size_t sample = 0; sample < count; ++sample) {
+        const auto value = static_cast<int16_t>(std::lround(std::sin((first + sample) % 48 * 2.0 * M_PI / 48.0) * 8192.0));
         dst[sample * 2] = value;
         dst[sample * 2 + 1] = value;
     }

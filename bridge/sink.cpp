@@ -23,9 +23,9 @@ Sink* emu_sink_open()
     return sink.release();
 }
 
-void emu_sink_set_rate(Sink* sink, uint32_t rate)
+void emu_sink_set_rate(Sink* sink, uint32_t numerator, uint32_t denominator)
 {
-    if (sink->ipc) sink->ipc->set_frame_rate(rate);
+    if (sink->ipc) sink->ipc->set_frame_rate(numerator, denominator);
 }
 
 void emu_sink_video(Sink* sink, uint64_t slot, const uint8_t* data, size_t stride)

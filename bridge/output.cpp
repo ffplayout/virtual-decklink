@@ -319,7 +319,7 @@ public:
     HRESULT EnableVideoOutput(BMDDisplayMode mode, BMDVideoOutputFlags flags) override
     {
         constexpr auto metadata_flags = bmdVideoOutputVANC | bmdVideoOutputVITC | bmdVideoOutputRP188;
-        if ((mode != bmdModeHD1080p25 && mode != bmdModeHD1080p24) || (flags & ~metadata_flags)) {
+        if (!find_mode(mode) || (flags & ~metadata_flags)) {
             std::fprintf(stderr, "Virtual DeckLink: unsupported output mode %08x or flags %08x\n", mode, flags);
             return E_INVALIDARG;
         }
@@ -328,8 +328,8 @@ public:
         failed_ = false;
         sink_ = emu_sink_open();
         if (!sink_) return E_FAIL;
-        rate_ = mode == bmdModeHD1080p24 ? 24 : fps;
-        emu_sink_set_rate(sink_, rate_);
+        rate_ = find_mode(mode)->rate;
+        emu_sink_set_rate(sink_, rate_.numerator, rate_.denominator);
         status_.output_mode = mode;
         trace_ = std::getenv("VIRTUAL_DECKLINK_TRACE") != nullptr;
         return S_OK;
@@ -349,6 +349,7 @@ public:
         next_recorded_sample_ = 0;
         sink_shift_ = 0;
         playback_base_ns_ = 0;
+        playback_base_sample_ = 0;
         return failed_ ? E_FAIL : S_OK;
     }
 
@@ -434,8 +435,9 @@ public:
         OwnedCom<Frame> owned(frame);
         std::lock_guard lock(mutex_);
         if (!sink_ || stopping_ || failed_ || video_count_ >= 120) return E_FAIL;
-        const auto period = ns_per_second / rate_;
-        if (rescale(duration, scale, ns_per_second) != period) return E_INVALIDARG;
+        const auto period = rate_.time(1);
+        const auto supplied_period = rescale(duration, scale, ns_per_second);
+        if (duration <= 0 || supplied_period < period - 1 || supplied_period > period + 1) return E_INVALIDARG;
         const auto at = running_ ? packet_deadline(source, period, video_clock_)
                                  : rescale(time, scale, ns_per_second);
         queue_.emplace(at, Scheduled{std::move(owned), {}, source});
@@ -587,9 +589,10 @@ public:
             std::lock_guard sink_lock(sink_mutex_);
             // Each scheduled playback has a fresh stream clock, while the IPC
             // timeline continues for as long as video output remains enabled.
-            const auto video_end = static_cast<__int128>(next_recorded_frame_) * ns_per_second / rate_;
+            const auto video_end = static_cast<__int128>(rate_.time(next_recorded_frame_));
             const auto audio_end = static_cast<__int128>(next_recorded_sample_) * ns_per_second / sample_rate;
             playback_base_ns_ = bounded_time(std::max(video_end, audio_end));
+            playback_base_sample_ = std::max<uint64_t>(rate_.time(next_recorded_frame_, sample_rate), next_recorded_sample_);
             sink_shift_ = 0;
         }
         origin_ = rescale(time, scale, ns_per_second);
@@ -609,7 +612,7 @@ public:
             auto packet = queue_.extract(queue_.begin());
             auto& item = packet.mapped();
             if (item.frame) {
-                packet.key() = packet_deadline(item.source_time, ns_per_second / rate_, video_clock_);
+                packet.key() = packet_deadline(item.source_time, rate_.time(1), video_clock_);
             } else if (audio_stream_ == bmdAudioOutputStreamTimestamped) {
                 const auto duration = rescale(item.audio.size() / sample_bytes, sample_rate, ns_per_second);
                 packet.key() = packet_deadline(item.source_time, duration, audio_clock_);
@@ -647,7 +650,7 @@ public:
         if (actual) *actual = rescale(requested, ns_per_second, scale);
         // FFmpeg stops at the last frame's start time. Preserve its corresponding
         // audio even when the audio packets have a different cadence.
-        const auto tail = time == 0 ? 0 : std::min(ns_per_second / rate_, std::numeric_limits<int64_t>::max() - requested);
+        const auto tail = time == 0 ? 0 : std::min(rate_.time(1), std::numeric_limits<int64_t>::max() - requested);
         halt(lock, requested, requested + tail);
         return failed_ ? E_FAIL : S_OK;
     }
@@ -746,7 +749,7 @@ private:
                 // Keep the playout deadline on the live clock. The file should
                 // resume after its last recorded sample, without idle padding.
                 std::lock_guard sink_lock(sink_mutex_);
-                const auto video_end = static_cast<__int128>(next_recorded_frame_) * ns_per_second / rate_;
+                const auto video_end = static_cast<__int128>(rate_.time(next_recorded_frame_));
                 const auto audio_end = static_cast<__int128>(next_recorded_sample_) * ns_per_second / sample_rate;
                 const auto file_end = std::max(video_end, audio_end) - playback_base_ns_;
                 sink_shift_ = std::max(sink_shift_,
@@ -766,7 +769,7 @@ private:
         std::lock_guard lock(sink_mutex_);
         const auto position = std::max<__int128>(0, static_cast<__int128>(relative) - sink_shift_) + playback_base_ns_;
         const auto slot = static_cast<uint64_t>(
-            (static_cast<__int128>(position) * rate_ + ns_per_second / 2) / ns_per_second);
+            (position * rate_.numerator + int64_t{rate_.denominator} * ns_per_second / 2) / (int64_t{rate_.denominator} * ns_per_second));
         const auto next = std::max(slot, next_recorded_frame_);
         void* data = nullptr;
         if (frame->GetBytes(&data) != S_OK || !data) return false;
@@ -936,7 +939,7 @@ private:
         }
         const auto skip = start < 0 ? std::min<size_t>(static_cast<size_t>(-start), count) : 0;
         if (skip == count) return true;
-        const auto first = static_cast<uint64_t>(audio_sample_at(playback_base_ns_)) +
+        const auto first = playback_base_sample_ +
                            static_cast<uint64_t>(std::max<int64_t>(start, 0));
         emu_sink_audio(sink_, first, item.audio.data() + skip * sample_bytes, count - skip);
         next_recorded_sample_ = std::max(next_recorded_sample_, first + count - skip);
@@ -952,7 +955,7 @@ private:
     std::shared_ptr<IDeckLinkVideoOutputCallback_v14_2_1> callback_;
     Sink* sink_ = nullptr;
     std::vector<uint8_t> converted_frame_;
-    int rate_ = fps;
+    FrameRate rate_;
     int64_t epoch_ = 0;
     int64_t origin_ = 0;
     PacketClock video_clock_;
@@ -963,6 +966,7 @@ private:
     int64_t audio_cutoff_ = -1;
     int64_t sink_shift_ = 0;
     int64_t playback_base_ns_ = 0;
+    uint64_t playback_base_sample_ = 0;
     uint64_t next_recorded_frame_ = 0;
     uint64_t next_recorded_sample_ = 0;
     uint32_t video_count_ = 0;

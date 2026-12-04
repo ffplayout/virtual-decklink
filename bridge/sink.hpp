@@ -11,7 +11,7 @@ struct Sink;
 // Never fails; a missing shared-memory object is reported once and ignored.
 Sink* emu_sink_open();
 // Frame rate of the output mode, forwarded to viewers.
-void emu_sink_set_rate(Sink*, uint32_t rate);
+void emu_sink_set_rate(Sink*, uint32_t numerator, uint32_t denominator = 1);
 // `slot` is the frame number and `first` the first sample index; both are
 // absolute positions on the output timeline. Repeats and overlaps are dropped.
 void emu_sink_video(Sink*, uint64_t slot, const uint8_t*, size_t stride);

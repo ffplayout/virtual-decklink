@@ -97,14 +97,14 @@ inline int64_t rescale(int64_t value, int64_t from, int64_t to)
 }
 
 inline HRESULT clock_time(BMDTimeScale scale, BMDTimeValue* time,
-                          BMDTimeValue* phase, BMDTimeValue* ticks, int rate = fps)
+                          BMDTimeValue* phase, BMDTimeValue* ticks, FrameRate rate = {})
 {
     if (!time || !phase || !ticks) return E_POINTER;
     if (scale <= 0) return E_INVALIDARG;
     const auto now = emu_clock_ns();
     *time = rescale(now, ns_per_second, scale);
-    *phase = rescale(now % (ns_per_second / rate), ns_per_second, scale);
-    *ticks = scale / rate;
+    *phase = rescale(now - rate.deadline(rate.frame_at(now)), ns_per_second, scale);
+    *ticks = rate.time(1, scale);
     return S_OK;
 }
 
@@ -146,9 +146,27 @@ private:
 
 struct VideoStatus {
     std::atomic<bool> input_enabled{false};
+    std::atomic<BMDDisplayMode> input_mode{bmdModeHD1080p25};
     std::atomic<BMDDisplayMode> output_mode{bmdModeUnknown};
     std::atomic<BMDPixelFormat> output_format{bmdFormatUnspecified};
 };
+
+struct VideoMode { BMDDisplayMode mode; FrameRate rate; const char* name; };
+inline constexpr VideoMode video_modes[] = {
+    {bmdModeHD1080p25, {25, 1}, "1080p25"},
+    {bmdModeHD1080p24, {24, 1}, "1080p24"},
+    {bmdModeHD1080p2398, {24000, 1001}, "1080p23.976"},
+    {bmdModeHD1080p2997, {30000, 1001}, "1080p29.97"},
+    {bmdModeHD1080p30, {30, 1}, "1080p30"},
+    {bmdModeHD1080p50, {50, 1}, "1080p50"},
+    {bmdModeHD1080p5994, {60000, 1001}, "1080p59.94"},
+    {bmdModeHD1080p6000, {60, 1}, "1080p60"},
+};
+inline const VideoMode* find_mode(BMDDisplayMode mode)
+{
+    for (const auto& candidate : video_modes) if (candidate.mode == mode) return &candidate;
+    return nullptr;
+}
 
 IDeckLinkInput_v14_2_1* make_input(IDeckLink*, VideoStatus&);
 IDeckLinkOutput_v14_2_1* make_output(IDeckLink*, VideoStatus&);
